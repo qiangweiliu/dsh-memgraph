@@ -181,8 +181,11 @@ class LocalFileMemoryAdapter(RawMemoryPort):
 
                 if ev_type == "user/message":
                     data = obj.get("data") or {}
+                    src_kind = (data.get("source") or {}).get("kind")
+                    if src_kind and src_kind != "user":
+                        continue
                     content = _extract_text_blocks(data.get("content"))
-                    if content:
+                    if content and not content.startswith("<system-reminder>") and not content.startswith("Current runtime context."):
                         day, ts = self._extract_day_and_ts(obj.get("time"), fallback_day)
                         records.append(
                             RawMemoryRecord(

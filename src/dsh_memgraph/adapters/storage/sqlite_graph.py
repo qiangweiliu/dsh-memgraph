@@ -65,6 +65,7 @@ class SQLiteGraphAdapter(GraphStorePort):
     def delete_node(self, node_id: str) -> None:
         with self._b.write_transaction() as conn:
             conn.execute("DELETE FROM graph_nodes WHERE node_id = ?", (node_id,))
+            conn.execute("DELETE FROM communities WHERE community_id = ?", (node_id,))
 
     def delete_nodes_by_day_events(self, day: str, keep_event_ids: set[str]) -> list[str]:
         removed: list[str] = []

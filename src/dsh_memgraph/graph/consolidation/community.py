@@ -72,10 +72,12 @@ def rebuild_communities(
     for nid, lbl in labels.items():
         clusters[lbl].append(nodes[nid])
 
-    # Clean old community nodes before writing refreshed summaries
-    for old_comm in graph_store.list_nodes(node_type=NodeType.COMMUNITY):
-        graph_store.delete_node(old_comm.node_id)
-        search_index.delete_document(old_comm.node_id)
+    # Clean old community nodes & persisted community rows before writing refreshed summaries
+    old_comm_ids = {n.node_id for n in graph_store.list_nodes(node_type=NodeType.COMMUNITY)}
+    old_comm_ids.update(c.community_id for c in graph_store.list_communities())
+    for old_id in old_comm_ids:
+        graph_store.delete_node(old_id)
+        search_index.delete_document(old_id)
 
     created = 0
     for members in clusters.values():
