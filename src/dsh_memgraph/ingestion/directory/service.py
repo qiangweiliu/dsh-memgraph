@@ -1,0 +1,265 @@
+"""L1B: DirectoryService — real-time spatial topology tracker emitting DirectoryDelta."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any, Callable
+
+from dsh_memgraph.domain.config import DirectoryConfig
+from dsh_memgraph.domain.events import (
+    DirectoryChangeKind,
+    DirectoryDelta,
+    DirectoryDeltaItem,
+)
+from dsh_memgraph.domain.models import DirectoryNode
+from dsh_memgraph.domain.ports import DirectoryStorePort, FSWatcherPort
+from dsh_memgraph.ingestion.directory.coalescer import DirectoryEventCoalescer
+from dsh_memgraph.ingestion.directory.matcher import (
+    detect_project_markers,
+    get_dir_inode,
+    load_local_ignore_patterns,
+    make_dir_id,
+    normalize_path,
+    should_ignore_name,
+    should_ignore_path,
+)
+
+
+DirectoryDeltaPublisher = Callable[[DirectoryDelta], None]
+
+
+class DirectoryService:
+    """L1B Write Channel: maintains live Workspace -> Project -> Directory topology.
+
+    Strict Boundary:
+    - Never reads file source code for semantics (only marker existence and ignore files).
+    - Never reads dsh raw memory logs.
+    - Never mutates the knowledge graph directly (emits DirectoryDelta to L2A instead).
+    """
+
+    def __init__(
+        self,
+        config: DirectoryConfig,
+        store: DirectoryStorePort,
+        watcher: FSWatcherPort | None = None,
+        on_delta: DirectoryDeltaPublisher | None = None,
+    ) -> None:
+        self.config = config
+        self.store = store
+        self.watcher = watcher
+        self._on_delta = on_delta
+        self._coalescer = DirectoryEventCoalescer(
+            debounce_ms=config.debounce_ms,
+            on_flush=self.apply_coalesced_items,
+        )
+
+    def scan_all(self) -> dict[str, Any]:
+        """Full reconciliation scan across all configured watch_roots."""
+        all_upserted: list[DirectoryNode] = []
+        all_removed_ids: list[str] = []
+        projects_detected = 0
+
+        for raw_root in self.config.watch_roots:
+            root = Path(raw_root).expanduser().resolve()
+            if not root.exists() or not root.is_dir():
+                continue
+            upserted, removed, proj_cnt = self._scan_root(root)
+            all_upserted.extend(upserted)
+            all_removed_ids.extend(r.dir_id for r in removed)
+            projects_detected += proj_cnt
+
+        delta = DirectoryDelta(
+            upserted=all_upserted,
+            removed_dir_ids=all_removed_ids,
+            full_sync=True,
+        )
+        if self._on_delta is not None:
+            self._on_delta(delta)
+
+        return {
+            "roots_scanned": len(self.config.watch_roots),
+            "active_directories": len(all_upserted),
+            "projects_detected": projects_detected,
+            "directories_removed": len(all_removed_ids),
+        }
+
+    def start_watching(self) -> str:
+        if self.watcher is None:
+            return "disabled"
+        return self.watcher.start(
+            self.config.watch_roots,
+            self._coalescer.submit,
+            should_ignore=lambda name: should_ignore_name(name, self.config.ignore_patterns),
+        )
+
+    def stop_watching(self) -> None:
+        self._coalescer.stop()
+        if self.watcher is not None:
+            self.watcher.stop()
+
+    def apply_coalesced_items(self, items: list[DirectoryDeltaItem]) -> DirectoryDelta:
+        """Apply a coalesced batch of FS changes and emit a DirectoryDelta to L2A."""
+        applied_items: list[DirectoryDeltaItem] = []
+        upserted_map: dict[str, DirectoryNode] = {}
+        removed_ids: set[str] = set()
+        roots_to_rescan: set[Path] = set()
+
+        for item in items:
+            root = Path(item.root_path).resolve()
+            target = Path(item.path)
+            if should_ignore_path(target, root, self.config.ignore_patterns):
+                continue
+
+            if item.kind == DirectoryChangeKind.MOVED and item.dest_path:
+                dest = Path(item.dest_path)
+                if should_ignore_path(dest, root, self.config.ignore_patterns):
+                    roots_to_rescan.add(root)
+                else:
+                    migrated = self.store.rename_directory(
+                        normalize_path(item.path),
+                        normalize_path(item.dest_path),
+                    )
+                    if migrated:
+                        for dir_id, _old_p, new_p in migrated:
+                            node = self.store.get_by_path(new_p)
+                            if node is not None:
+                                upserted_map[node.dir_id] = node
+                        applied_items.append(item)
+                    else:
+                        roots_to_rescan.add(root)
+            else:
+                roots_to_rescan.add(root)
+                applied_items.append(item)
+
+        for root in roots_to_rescan:
+            if root.exists() and root.is_dir():
+                upserted, removed, _ = self._scan_root(root)
+                for n in upserted:
+                    upserted_map[n.dir_id] = n
+                for r in removed:
+                    removed_ids.add(r.dir_id)
+
+        delta = DirectoryDelta(
+            items=applied_items,
+            upserted=list(upserted_map.values()),
+            removed_dir_ids=sorted(removed_ids),
+            full_sync=False,
+        )
+        if self._on_delta is not None and (delta.upserted or delta.removed_dir_ids or delta.items):
+            self._on_delta(delta)
+        return delta
+
+    def resolve_path(self, raw_path: str) -> DirectoryNode | None:
+        """Resolve any absolute/relative path or directory name to the closest tracked DirectoryNode."""
+        if not raw_path:
+            return None
+        directories = self.store.list_directories(only_existing=True)
+        if not directories:
+            return None
+
+        candidate_norm = raw_path.replace("\\", "/").rstrip("/").lower()
+        try:
+            resolved_norm = str(Path(raw_path).expanduser().resolve()).replace("\\", "/").rstrip("/").lower()
+        except OSError:
+            resolved_norm = candidate_norm
+
+        best_prefix: DirectoryNode | None = None
+        best_len = -1
+        for entry in directories:
+            entry_norm = entry.path.replace("\\", "/").rstrip("/").lower()
+            for probe in (resolved_norm, candidate_norm):
+                if probe == entry_norm or probe.startswith(entry_norm + "/"):
+                    if len(entry_norm) > best_len:
+                        best_prefix = entry
+                        best_len = len(entry_norm)
+        if best_prefix is not None:
+            return best_prefix
+
+        for entry in sorted(directories, key=lambda d: (-int(d.is_project), d.depth)):
+            entry_norm = entry.path.replace("\\", "/").rstrip("/").lower()
+            if entry_norm.endswith("/" + candidate_norm) or entry.name.lower() == candidate_norm:
+                return entry
+        return None
+
+    def _scan_root(self, root: Path) -> tuple[list[DirectoryNode], list[DirectoryNode], int]:
+        root_resolved = root.resolve()
+        root_str = str(root_resolved)
+        base_depth = len(root_resolved.parts)
+        active_paths: set[str] = set()
+        project_roots: dict[str, str] = {}
+        upserted: list[DirectoryNode] = []
+        projects_detected = 0
+
+        ignore_stack: dict[str, list[str]] = {root_str: list(self.config.ignore_patterns)}
+
+        for dirpath, dirnames, _filenames in os.walk(root_resolved):
+            current = Path(dirpath)
+            current_str = str(current)
+            depth = len(current.parts) - base_depth
+
+            # Inherit parent ignore patterns + optional directory-local .gitignore
+            parent_patterns = ignore_stack.get(str(current.parent), list(self.config.ignore_patterns))
+            cur_patterns = list(parent_patterns)
+            if self.config.respect_gitignore:
+                extra = load_local_ignore_patterns(current)
+                if extra:
+                    cur_patterns.extend(extra)
+            ignore_stack[current_str] = cur_patterns
+
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if not should_ignore_name(d, cur_patterns)
+                and depth < self.config.max_depth
+            ]
+            active_paths.add(current_str)
+
+            markers = detect_project_markers(current, self.config.project_markers)
+            is_project = bool(markers)
+            if is_project:
+                project_roots[current_str] = current_str
+                projects_detected += 1
+
+            inherited_project = self._find_nearest_project_root(current, root_resolved, project_roots)
+            inode = get_dir_inode(current)
+            existing = self.store.get_by_path(current_str)
+            if existing is None and inode is not None:
+                # Identity preservation across external offline renames using OS inode
+                inode_match = self.store.get_by_inode(inode, root_str)
+                if inode_match is not None and not Path(inode_match.path).exists():
+                    existing = inode_match
+
+            node = DirectoryNode(
+                dir_id=existing.dir_id if existing else make_dir_id(current_str),
+                path=current_str,
+                name=current.name or current_str,
+                parent_path=None if current == root_resolved else str(current.parent),
+                root_path=root_str,
+                is_project=is_project,
+                project_root=inherited_project,
+                project_markers=markers,
+                depth=depth,
+                inode=inode,
+                exists=True,
+            )
+            self.store.upsert_directory(node)
+            upserted.append(node)
+
+        removed = self.store.mark_missing(root_str, active_paths)
+        return upserted, removed, projects_detected
+
+    @staticmethod
+    def _find_nearest_project_root(
+        current: Path,
+        watch_root: Path,
+        known_projects: dict[str, str],
+    ) -> str | None:
+        probe = current
+        while True:
+            probe_str = str(probe)
+            if probe_str in known_projects:
+                return known_projects[probe_str]
+            if probe == watch_root or probe.parent == probe:
+                return None
+            probe = probe.parent

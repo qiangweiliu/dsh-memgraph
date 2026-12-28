@@ -1,0 +1,238 @@
+"""L3: SearchIndexPort adapter backed by SQLite FTS5 (BM25) + local cosine vector table."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import sqlite3
+from typing import Any
+
+from dsh_memgraph.adapters.storage.sqlite_bundle import SQLiteBundle, utc_now_iso
+from dsh_memgraph.domain.ports import SearchHit, SearchIndexPort
+
+
+EN_TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
+CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+
+
+def segment_for_fts(text: str) -> list[str]:
+    """Produce FTS5-friendly multilingual tokens (ASCII identifiers + CJK bigrams/unigrams)."""
+    low = text.lower()
+    tokens: list[str] = []
+    for m in EN_TOKEN_RE.findall(low):
+        if len(m) >= 2:
+            tokens.append(m)
+            if "_" in m:
+                tokens.extend(part for part in m.split("_") if len(part) >= 2)
+    for run in CJK_RUN_RE.findall(low):
+        if len(run) <= 2:
+            tokens.append(run)
+        else:
+            for i in range(len(run) - 1):
+                tokens.append(run[i : i + 2])
+            if len(run) <= 6:
+                tokens.append(run)
+    return tokens
+
+
+class SQLiteSearchIndexAdapter(SearchIndexPort):
+    """Combines native SQLite FTS5 (BM25) with optional dense cosine vector retrieval."""
+
+    def __init__(self, bundle: SQLiteBundle) -> None:
+        self._b = bundle
+
+    def upsert_document(
+        self,
+        node_id: str,
+        node_type: str,
+        scope: str,
+        project_id: str | None,
+        day: str | None,
+        title: str,
+        body: str,
+        embedding: list[float] | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        tokens_text = " ".join(segment_for_fts(f"{title} {body}"))
+        with self._b.lock, self._b.conn:
+            self._b.conn.execute(
+                """
+                INSERT INTO search_docs (node_id, node_type, scope, project_id, day, title, body, tokens_text, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(node_id) DO UPDATE SET
+                    node_type = excluded.node_type,
+                    scope = excluded.scope,
+                    project_id = excluded.project_id,
+                    day = excluded.day,
+                    title = excluded.title,
+                    body = excluded.body,
+                    tokens_text = excluded.tokens_text,
+                    updated_at = excluded.updated_at
+                """,
+                (node_id, node_type, scope, project_id, day, title, body, tokens_text, now),
+            )
+            if self._b.fts5_enabled:
+                self._b.conn.execute("DELETE FROM search_fts WHERE node_id = ?", (node_id,))
+                self._b.conn.execute(
+                    "INSERT INTO search_fts (node_id, tokens_text) VALUES (?, ?)",
+                    (node_id, tokens_text),
+                )
+            if embedding:
+                norm = math.sqrt(sum(v * v for v in embedding))
+                if norm > 0:
+                    self._b.conn.execute(
+                        """
+                        INSERT INTO search_vectors (node_id, embedding_json, norm, updated_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(node_id) DO UPDATE SET
+                            embedding_json = excluded.embedding_json,
+                            norm = excluded.norm,
+                            updated_at = excluded.updated_at
+                        """,
+                        (node_id, json.dumps(embedding), norm, now),
+                    )
+
+    def delete_document(self, node_id: str) -> None:
+        with self._b.lock, self._b.conn:
+            self._b.conn.execute("DELETE FROM search_docs WHERE node_id = ?", (node_id,))
+            if self._b.fts5_enabled:
+                self._b.conn.execute("DELETE FROM search_fts WHERE node_id = ?", (node_id,))
+
+    def search_lexical(
+        self,
+        query: str,
+        top_k: int = 20,
+        project_id: str | None = None,
+        days: list[str] | None = None,
+    ) -> list[SearchHit]:
+        q_tokens = list(dict.fromkeys(segment_for_fts(query)))
+        if not q_tokens and not days:
+            return []
+
+        if self._b.fts5_enabled and q_tokens:
+            try:
+                return self._search_fts5(q_tokens, top_k=top_k, project_id=project_id, days=days)
+            except sqlite3.OperationalError:
+                pass
+        return self._search_fallback(q_tokens, top_k=top_k, project_id=project_id, days=days)
+
+    def _search_fts5(
+        self,
+        q_tokens: list[str],
+        top_k: int,
+        project_id: str | None,
+        days: list[str] | None,
+    ) -> list[SearchHit]:
+        fts_expr = " OR ".join(f'"{t}"' for t in q_tokens[:24])
+        clauses = ["search_fts MATCH ?"]
+        params: list[Any] = [fts_expr]
+        if project_id is not None:
+            clauses.append("d.project_id = ?")
+            params.append(project_id)
+        if days:
+            placeholders = ",".join("?" for _ in days)
+            clauses.append(f"d.day IN ({placeholders})")
+            params.extend(days)
+
+        sql = f"""
+            SELECT d.node_id, -bm25(search_fts) AS raw_score
+            FROM search_fts
+            JOIN search_docs d ON d.node_id = search_fts.node_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY bm25(search_fts) ASC
+            LIMIT ?
+        """
+        params.append(top_k)
+        with self._b.lock:
+            rows = self._b.conn.execute(sql, params).fetchall()
+        # Normalize positive BM25 scores cleanly into (0, 1]
+        return [
+            SearchHit(
+                node_id=r["node_id"],
+                score=max(0.01, float(r["raw_score"])),
+                channel="fts5",
+            )
+            for r in rows
+        ]
+
+    def _search_fallback(
+        self,
+        q_tokens: list[str],
+        top_k: int,
+        project_id: str | None,
+        days: list[str] | None,
+    ) -> list[SearchHit]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if days:
+            placeholders = ",".join("?" for _ in days)
+            clauses.append(f"day IN ({placeholders})")
+            params.extend(days)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._b.lock:
+            rows = self._b.conn.execute(f"SELECT node_id, tokens_text FROM search_docs {where}", params).fetchall()
+
+        q_set = set(q_tokens)
+        scored: list[SearchHit] = []
+        for r in rows:
+            doc_tokens = set(r["tokens_text"].split())
+            overlap = len(q_set & doc_tokens) if q_set else 1
+            if overlap > 0:
+                score = overlap / max(len(q_set), 1)
+                scored.append(SearchHit(node_id=r["node_id"], score=score, channel="fts5"))
+        scored.sort(key=lambda h: (-h.score, h.node_id))
+        return scored[:top_k]
+
+    def search_vector(
+        self,
+        query_embedding: list[float],
+        top_k: int = 20,
+        project_id: str | None = None,
+        days: list[str] | None = None,
+    ) -> list[SearchHit]:
+        q_norm = math.sqrt(sum(v * v for v in query_embedding))
+        if q_norm == 0.0:
+            return []
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if project_id is not None:
+            clauses.append("d.project_id = ?")
+            params.append(project_id)
+        if days:
+            placeholders = ",".join("?" for _ in days)
+            clauses.append(f"d.day IN ({placeholders})")
+            params.extend(days)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        sql = f"""
+            SELECT v.node_id, v.embedding_json, v.norm
+            FROM search_vectors v
+            JOIN search_docs d ON d.node_id = v.node_id
+            {where}
+        """
+        with self._b.lock:
+            rows = self._b.conn.execute(sql, params).fetchall()
+
+        hits: list[SearchHit] = []
+        for r in rows:
+            vec = json.loads(r["embedding_json"])
+            if len(vec) != len(query_embedding):
+                continue
+            dot = sum(a * b for a, b in zip(query_embedding, vec))
+            denom = q_norm * float(r["norm"])
+            if denom > 0:
+                sim = dot / denom
+                if sim > 0.05:
+                    hits.append(SearchHit(node_id=r["node_id"], score=sim, channel="vector"))
+        hits.sort(key=lambda h: (-h.score, h.node_id))
+        return hits[:top_k]
+
+    def has_vectors(self) -> bool:
+        with self._b.lock:
+            cnt = self._b.conn.execute("SELECT COUNT(*) FROM search_vectors").fetchone()[0]
+            return cnt > 0

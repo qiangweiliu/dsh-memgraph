@@ -1,0 +1,231 @@
+"""L3: Strictly read-only RawMemoryPort adapter for local dsh files (JSONL, JSON, MD, TXT, LOG)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from dsh_memgraph.domain.models import ProvenancePointer, RawMemoryRecord
+from dsh_memgraph.domain.ports import RawMemoryPort
+
+
+SUPPORTED_EXTENSIONS = {".jsonl", ".json", ".md", ".markdown", ".txt", ".log"}
+DATE_IN_NAME_RE = re.compile(r"(20\d{2}-\d{2}-\d{2})")
+ISO_TS_RE = re.compile(r"(20\d{2}-\d{2}-\d{2})[T\s](\d{2}:\d{2}(?::\d{2})?)")
+MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
+
+
+class LocalFileMemoryAdapter(RawMemoryPort):
+    """Reads dsh local raw memory files without ever mutating them."""
+
+    def __init__(self, raw_memory_dir: str | Path) -> None:
+        self.raw_memory_dir = Path(raw_memory_dir).expanduser().resolve()
+
+    def list_sources(self) -> list[Path]:
+        if not self.raw_memory_dir.exists():
+            return []
+        return [
+            p
+            for p in sorted(self.raw_memory_dir.rglob("*"))
+            if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
+        ]
+
+    def read_records(self, source_path: Path) -> list[RawMemoryRecord]:
+        path = Path(source_path).resolve()
+        suffix = path.suffix.lower()
+        if suffix == ".jsonl":
+            return self._read_jsonl(path)
+        if suffix == ".json":
+            return self._read_json(path)
+        return self._read_text_or_markdown(path)
+
+    def fetch_detail(self, pointer: ProvenancePointer, context_lines: int = 3) -> str:
+        path = Path(pointer.source_path)
+        if not path.exists() or not path.is_file():
+            return f"[Source file not found: {pointer.source_path}]"
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if not lines:
+            return ""
+        if pointer.start_line is None:
+            return "\n".join(f"{i + 1}: {line}" for i, line in enumerate(lines[:100]))
+        start_idx = max(0, pointer.start_line - 1 - max(0, context_lines))
+        end_line = pointer.end_line if pointer.end_line is not None else pointer.start_line
+        end_idx = min(len(lines), end_line + max(0, context_lines))
+        return "\n".join(f"{i + 1}: {lines[i]}" for i in range(start_idx, end_idx))
+
+    def _infer_default_day(self, path: Path) -> str:
+        m = DATE_IN_NAME_RE.search(path.name)
+        if m:
+            return m.group(1)
+        return datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d")
+
+    @staticmethod
+    def _extract_day_and_ts(raw_ts: Any, fallback_day: str) -> tuple[str, str]:
+        if isinstance(raw_ts, str) and raw_ts.strip():
+            text = raw_ts.strip()
+            m = DATE_IN_NAME_RE.search(text)
+            if m:
+                return m.group(1), text
+        return fallback_day, f"{fallback_day}T00:00:00"
+
+    @staticmethod
+    def _make_record_id(source_path: Path, line_no: int, content: str) -> str:
+        digest = hashlib.sha1(f"{source_path}:{line_no}:{content[:80]}".encode("utf-8")).hexdigest()[:12]
+        return f"rec:{digest}"
+
+    def _read_jsonl(self, path: Path) -> list[RawMemoryRecord]:
+        fallback_day = self._infer_default_day(path)
+        records: list[RawMemoryRecord] = []
+        for idx, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError:
+                records.append(
+                    RawMemoryRecord(
+                        record_id=self._make_record_id(path, idx, stripped),
+                        timestamp=f"{fallback_day}T00:00:00",
+                        day=fallback_day,
+                        content=stripped,
+                        source_path=str(path),
+                        start_line=idx,
+                        end_line=idx,
+                    )
+                )
+                continue
+            if not isinstance(obj, dict):
+                continue
+            content = str(obj.get("content") or obj.get("text") or obj.get("message") or "").strip()
+            if not content:
+                continue
+            day, ts = self._extract_day_and_ts(
+                obj.get("timestamp") or obj.get("ts") or obj.get("time") or obj.get("date"),
+                fallback_day,
+            )
+            tags = obj.get("tags") or []
+            if isinstance(tags, str):
+                tags = [t.strip() for t in tags.split(",") if t.strip()]
+            records.append(
+                RawMemoryRecord(
+                    record_id=str(obj.get("id") or obj.get("record_id") or self._make_record_id(path, idx, content)),
+                    timestamp=ts,
+                    day=day,
+                    content=content,
+                    source_path=str(path),
+                    start_line=idx,
+                    end_line=idx,
+                    session_id=obj.get("session_id") or obj.get("session"),
+                    role=str(obj.get("role") or "user"),
+                    cwd=obj.get("cwd") or obj.get("path") or obj.get("project_path"),
+                    tags=tuple(str(t) for t in tags),
+                )
+            )
+        return records
+
+    def _read_json(self, path: Path) -> list[RawMemoryRecord]:
+        fallback_day = self._infer_default_day(path)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            return []
+        if isinstance(payload, list):
+            items = payload
+        elif isinstance(payload, dict):
+            items = payload.get("records") or payload.get("messages") or payload.get("memories") or [payload]
+        else:
+            return []
+
+        records: list[RawMemoryRecord] = []
+        for idx, obj in enumerate(items, start=1):
+            if not isinstance(obj, dict):
+                continue
+            content = str(obj.get("content") or obj.get("text") or obj.get("message") or "").strip()
+            if not content:
+                continue
+            day, ts = self._extract_day_and_ts(
+                obj.get("timestamp") or obj.get("ts") or obj.get("time") or obj.get("date"),
+                fallback_day,
+            )
+            records.append(
+                RawMemoryRecord(
+                    record_id=str(obj.get("id") or obj.get("record_id") or self._make_record_id(path, idx, content)),
+                    timestamp=ts,
+                    day=day,
+                    content=content,
+                    source_path=str(path),
+                    session_id=obj.get("session_id") or obj.get("session"),
+                    role=str(obj.get("role") or "user"),
+                    cwd=obj.get("cwd") or obj.get("path"),
+                    tags=tuple(str(t) for t in (obj.get("tags") or [])),
+                )
+            )
+        return records
+
+    def _read_text_or_markdown(self, path: Path) -> list[RawMemoryRecord]:
+        fallback_day = self._infer_default_day(path)
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        records: list[RawMemoryRecord] = []
+
+        current_day = fallback_day
+        current_session: str | None = None
+        block_lines: list[str] = []
+        block_start = 1
+
+        def flush(end_line: int) -> None:
+            nonlocal block_lines
+            content = "\n".join(block_lines).strip()
+            if not content:
+                block_lines = []
+                return
+            ts_match = ISO_TS_RE.search(content)
+            day = ts_match.group(1) if ts_match else current_day
+            ts = f"{ts_match.group(1)}T{ts_match.group(2)}" if ts_match else f"{day}T00:00:00"
+            records.append(
+                RawMemoryRecord(
+                    record_id=self._make_record_id(path, block_start, content),
+                    timestamp=ts,
+                    day=day,
+                    content=content,
+                    source_path=str(path),
+                    start_line=block_start,
+                    end_line=end_line,
+                    session_id=current_session,
+                )
+            )
+            block_lines = []
+
+        for line_no, raw_line in enumerate(lines, start=1):
+            stripped = raw_line.strip()
+            heading = MD_HEADING_RE.match(stripped)
+            if heading:
+                flush(line_no - 1)
+                heading_text = heading.group(2).strip()
+                date_match = DATE_IN_NAME_RE.search(heading_text)
+                if date_match:
+                    current_day = date_match.group(1)
+                    if heading_text == date_match.group(1):
+                        block_start = line_no + 1
+                        continue
+                else:
+                    current_session = heading_text
+                block_start = line_no
+                block_lines = [raw_line]
+                continue
+
+            if not stripped:
+                flush(line_no - 1)
+                block_start = line_no + 1
+                continue
+
+            if not block_lines:
+                block_start = line_no
+            block_lines.append(raw_line)
+
+        flush(len(lines))
+        return records

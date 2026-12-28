@@ -1,0 +1,162 @@
+"""L4 Stage 3: Reciprocal Rank Fusion (RRF), time-decay reranking, and escalation gating."""
+
+from __future__ import annotations
+
+import math
+from collections import defaultdict
+from datetime import date
+
+from dsh_memgraph.domain.config import ArbitrationConfig
+from dsh_memgraph.domain.models import (
+    GraphNode,
+    NodeType,
+    RetrievalHit,
+    TemporalGraphEdge,
+)
+from dsh_memgraph.domain.ports import GraphStorePort, SearchHit
+
+
+class RRFFusionEngine:
+    """Combines ranked candidate lists from heterogeneous retrieval arms via RRF."""
+
+    def __init__(self, config: ArbitrationConfig, graph_store: GraphStorePort) -> None:
+        self.config = config
+        self.graph_store = graph_store
+
+    def fuse(
+        self,
+        arm_results: dict[str, list[SearchHit]],
+        scope_used: str,
+        top_k: int,
+        detected_days: list[str],
+        only_valid: bool = True,
+        as_of: str | None = None,
+        allowed_project_id: str | None = None,
+    ) -> list[RetrievalHit]:
+        rrf_scores: dict[str, float] = defaultdict(float)
+        arm_ranks: dict[str, dict[str, int]] = defaultdict(dict)
+
+        for arm_name, hits in arm_results.items():
+            w = self._arm_weight(arm_name)
+            for rank, hit in enumerate(hits, start=1):
+                rrf_scores[hit.node_id] += w / (self.config.rrf_k + rank)
+                arm_ranks[hit.node_id][arm_name] = rank
+
+        if not rrf_scores:
+            return []
+
+        today = date.today()
+        day_set = set(detected_days)
+        all_nodes: dict[str, GraphNode] = {n.node_id: n for n in self.graph_store.list_nodes()}
+        edges = self.graph_store.list_edges(only_valid=only_valid, as_of=as_of)
+        adj: dict[str, list[tuple[str, TemporalGraphEdge]]] = defaultdict(list)
+        for e in edges:
+            adj[e.source_id].append((e.target_id, e))
+            adj[e.target_id].append((e.source_id, e))
+
+        ranked: list[RetrievalHit] = []
+        for nid, base_rrf in rrf_scores.items():
+            node = all_nodes.get(nid)
+            if node is None:
+                continue
+            if node.node_type == NodeType.WORKSPACE:
+                continue
+            # Double-enforce strict local scope boundary if allowed_project_id is set
+            if allowed_project_id is not None:
+                if node.node_type == NodeType.EVENT and node.project_id and node.project_id != allowed_project_id:
+                    continue
+                if node.node_type == NodeType.PROJECT and node.node_id != allowed_project_id:
+                    continue
+
+            importance = node.importance_score
+            decay = self._time_decay(node.day, today)
+            day_boost = 1.35 if (node.day and node.day in day_set) else 1.0
+            type_prior = {
+                NodeType.EVENT: 1.12,
+                NodeType.COMMUNITY: 1.02,
+                NodeType.DAY: 0.96,
+                NodeType.PROJECT: 0.90,
+                NodeType.DIRECTORY: 0.85,
+                NodeType.ENTITY: 0.78,
+            }.get(node.node_type, 0.85)
+
+            final_score = base_rrf * type_prior * (0.75 + 0.25 * importance) * decay * day_boost
+
+            related_nodes = []
+            for nb_id, edge in adj.get(nid, [])[:10]:
+                nb = all_nodes.get(nb_id)
+                if nb is None:
+                    continue
+                item = {
+                    "node_id": nb_id,
+                    "node_type": nb.node_type.value,
+                    "label": nb.label,
+                    "edge_type": edge.edge_type.value,
+                }
+                if edge.claim_predicate:
+                    item["predicate"] = edge.claim_predicate
+                    item["valid_at"] = edge.valid_at
+                    item["invalid_at"] = edge.invalid_at
+                related_nodes.append(item)
+
+            ranked.append(
+                RetrievalHit(
+                    node_id=nid,
+                    node_type=node.node_type.value,
+                    title=node.label,
+                    summary=node.summary_text,
+                    score=final_score,
+                    scope_used=scope_used,
+                    day=node.day,
+                    arm_ranks=dict(arm_ranks[nid]),
+                    related_paths=node.related_paths_list,
+                    related_nodes=related_nodes,
+                    provenance=node.provenance_list,
+                )
+            )
+
+        ranked.sort(key=lambda h: (-h.score, h.node_id))
+        return ranked[:top_k]
+
+    def should_escalate(self, local_hits: list[RetrievalHit]) -> bool:
+        """Gate deciding whether HYBRID_ESCALATE must promote a weak local recall to GLOBAL."""
+        if not local_hits:
+            return True
+        event_hits = [h for h in local_hits if h.node_type == NodeType.EVENT.value]
+        if len(event_hits) == 0:
+            return True
+        if len(local_hits) < self.config.escalation_min_results:
+            return True
+        return local_hits[0].score < self.config.escalation_min_score
+
+    @staticmethod
+    def merge_hits(
+        local_hits: list[RetrievalHit],
+        global_hits: list[RetrievalHit],
+        top_k: int,
+    ) -> list[RetrievalHit]:
+        by_id: dict[str, RetrievalHit] = {}
+        for h in local_hits:
+            by_id[h.node_id] = h
+        for h in global_hits:
+            existing = by_id.get(h.node_id)
+            if existing is None or h.score > existing.score:
+                by_id[h.node_id] = h
+        return sorted(by_id.values(), key=lambda h: (-h.score, h.node_id))[:top_k]
+
+    def _arm_weight(self, arm_name: str) -> float:
+        if "graph" in arm_name:
+            return self.config.arm_weight_graph
+        if "vector" in arm_name:
+            return self.config.arm_weight_vector
+        return self.config.arm_weight_fts
+
+    def _time_decay(self, day_str: str | None, today: date) -> float:
+        if not day_str:
+            return 0.94
+        try:
+            d = date.fromisoformat(day_str)
+            age_days = max(0, (today - d).days)
+            return 0.6 + 0.4 * math.pow(0.5, age_days / max(self.config.half_life_days, 1.0))
+        except ValueError:
+            return 0.94

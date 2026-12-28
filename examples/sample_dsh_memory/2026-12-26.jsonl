@@ -1,0 +1,3 @@
+{"id": "rec-001", "timestamp": "2026-12-26T09:40:00", "session_id": "sess-auth-01", "role": "user", "cwd": "workspaces/alpha-api/src/auth", "tags": ["Redis", "JWT", "auth"], "content": "排查 alpha-api 登录态过期问题，发现旧的 JWT 黑名单没有同步到 Redis 集群。"}
+{"id": "rec-002", "timestamp": "2026-12-26T10:25:00", "session_id": "sess-auth-01", "role": "assistant", "cwd": "workspaces/alpha-api/src/auth", "tags": ["Redis", "JWT"], "content": "最终决定 alpha-api 缓存采用 Redis 分布式锁与短期刷新令牌机制，已完成重构并通过回归测试。"}
+{"id": "rec-003", "timestamp": "2026-12-26T15:10:00", "session_id": "sess-billing-01", "role": "user", "cwd": "workspaces/beta-billing/services", "tags": ["SQLite", "账单"], "content": "完成 beta-billing 离线对账脚本迁移，beta-billing 数据库选用 SQLite WAL 模式提升本地并发写入性能。"}

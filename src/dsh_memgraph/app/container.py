@@ -1,0 +1,170 @@
+"""L5A: Dependency Injection container wiring L0 Ports -> L1/L2/L3/L4."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from dsh_memgraph.adapters.llm.openai_compat import (
+    OpenAICompatEmbeddingAdapter,
+    OpenAICompatLLMAdapter,
+)
+from dsh_memgraph.adapters.raw_memory.local_files import LocalFileMemoryAdapter
+from dsh_memgraph.adapters.storage.sqlite_bundle import SQLiteBundle
+from dsh_memgraph.adapters.storage.sqlite_directory import SQLiteDirectoryAdapter
+from dsh_memgraph.adapters.storage.sqlite_graph import SQLiteGraphAdapter
+from dsh_memgraph.adapters.storage.sqlite_search import SQLiteSearchIndexAdapter
+from dsh_memgraph.adapters.storage.sqlite_summary import SQLiteSummaryAdapter
+from dsh_memgraph.adapters.watcher.watchdog_adapter import WatchdogWatcherAdapter
+from dsh_memgraph.domain.config import MemGraphConfig
+from dsh_memgraph.app.event_bus import EventBus
+from dsh_memgraph.domain.events import DirectoryDelta, SummarizationDelta
+from dsh_memgraph.domain.ports import (
+    DayExtractorPort,
+    DirectoryStorePort,
+    EmbeddingPort,
+    FSWatcherPort,
+    GraphScopePort,
+    GraphStorePort,
+    LLMPort,
+    RawMemoryPort,
+    SearchIndexPort,
+    SummaryStorePort,
+)
+from dsh_memgraph.graph.consolidation import ConsolidationPipeline
+from dsh_memgraph.graph.delta_builder import OnlineDeltaGraphBuilder
+from dsh_memgraph.graph.scope import GraphScopeView
+from dsh_memgraph.ingestion.directory.service import DirectoryService
+from dsh_memgraph.ingestion.summarization.service import SummarizationService
+from dsh_memgraph.retrieval.service import RetrievalService
+
+
+@dataclass
+class AppContainer:
+    config: MemGraphConfig
+    event_bus: EventBus
+    sqlite_bundle: SQLiteBundle | None
+    raw_memory: RawMemoryPort
+    summary_store: SummaryStorePort
+    directory_store: DirectoryStorePort
+    graph_store: GraphStorePort
+    search_index: SearchIndexPort
+    llm: LLMPort
+    embedding: EmbeddingPort
+    watcher: FSWatcherPort
+    summarization: SummarizationService
+    directory: DirectoryService
+    delta_builder: OnlineDeltaGraphBuilder
+    scope_view: GraphScopePort
+    consolidation: ConsolidationPipeline
+    retrieval: RetrievalService
+
+    def close(self) -> None:
+        self.directory.stop_watching()
+        if self.sqlite_bundle is not None:
+            self.sqlite_bundle.close()
+
+
+def build_container(
+    config: MemGraphConfig,
+    *,
+    raw_memory: RawMemoryPort | None = None,
+    summary_store: SummaryStorePort | None = None,
+    directory_store: DirectoryStorePort | None = None,
+    graph_store: GraphStorePort | None = None,
+    search_index: SearchIndexPort | None = None,
+    llm: LLMPort | None = None,
+    embedding: EmbeddingPort | None = None,
+    watcher: FSWatcherPort | None = None,
+    extractor: DayExtractorPort | None = None,
+) -> AppContainer:
+    """Assemble the complete v2 Hexagonal + CQRS dependency graph."""
+    config.validate_isolation()
+
+    needs_sqlite = any(
+        p is None for p in (summary_store, directory_store, graph_store, search_index)
+    )
+    bundle = SQLiteBundle(config.db_path) if needs_sqlite else None
+
+    resolved_raw = raw_memory or LocalFileMemoryAdapter(config.raw_memory_path)
+    resolved_summary = summary_store or SQLiteSummaryAdapter(bundle)  # type: ignore[arg-type]
+    resolved_directory = directory_store or SQLiteDirectoryAdapter(bundle)  # type: ignore[arg-type]
+    resolved_graph = graph_store or SQLiteGraphAdapter(bundle)  # type: ignore[arg-type]
+    resolved_search = search_index or SQLiteSearchIndexAdapter(bundle)  # type: ignore[arg-type]
+    resolved_llm = llm or OpenAICompatLLMAdapter(config.llm)
+    resolved_embedding = embedding or OpenAICompatEmbeddingAdapter(config.embedding)
+    resolved_watcher = watcher or WatchdogWatcherAdapter(
+        ignore_patterns=config.directory.ignore_patterns,
+        max_depth=config.directory.max_depth,
+        poll_interval_seconds=config.directory.poll_interval_seconds,
+        prefer_watchdog=config.directory.prefer_watchdog,
+    )
+
+    bus = EventBus()
+
+    delta_builder = OnlineDeltaGraphBuilder(
+        graph_store=resolved_graph,
+        directory_store=resolved_directory,
+        search_index=resolved_search,
+        embedding_port=resolved_embedding,
+    )
+    scope_view = GraphScopeView(
+        graph_store=resolved_graph,
+        directory_store=resolved_directory,
+    )
+    consolidation = ConsolidationPipeline(
+        config=config.consolidation,
+        graph_store=resolved_graph,
+        search_index=resolved_search,
+        llm=resolved_llm,
+        embedding_port=resolved_embedding,
+    )
+
+    # Wire L1 -> EventBus -> L2A (incremental write channel)
+    bus.subscribe(DirectoryDelta, lambda delta: delta_builder.apply_directory_delta(delta))
+    bus.subscribe(SummarizationDelta, lambda delta: delta_builder.apply_summarization_delta(delta))
+
+    summarization = SummarizationService(
+        config=config.summarization,
+        daily_export_dir=config.daily_export_path,
+        raw_memory=resolved_raw,
+        summary_store=resolved_summary,
+        llm=resolved_llm,
+        extractor=extractor,
+        on_delta=bus.publish,
+    )
+    directory = DirectoryService(
+        config=config.directory,
+        store=resolved_directory,
+        watcher=resolved_watcher,
+        on_delta=bus.publish,
+    )
+    retrieval = RetrievalService(
+        config=config.arbitration,
+        scope_port=scope_view,
+        graph_store=resolved_graph,
+        summary_store=resolved_summary,
+        search_index=resolved_search,
+        raw_memory=resolved_raw,
+        llm=resolved_llm,
+        embedding_port=resolved_embedding,
+    )
+
+    return AppContainer(
+        config=config,
+        event_bus=bus,
+        sqlite_bundle=bundle,
+        raw_memory=resolved_raw,
+        summary_store=resolved_summary,
+        directory_store=resolved_directory,
+        graph_store=resolved_graph,
+        search_index=resolved_search,
+        llm=resolved_llm,
+        embedding=resolved_embedding,
+        watcher=resolved_watcher,
+        summarization=summarization,
+        directory=directory,
+        delta_builder=delta_builder,
+        scope_view=scope_view,
+        consolidation=consolidation,
+        retrieval=retrieval,
+    )

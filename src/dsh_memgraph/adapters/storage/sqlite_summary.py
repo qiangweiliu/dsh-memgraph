@@ -1,0 +1,177 @@
+"""L3: SummaryStorePort adapter backed by SQLite."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+
+from dsh_memgraph.adapters.storage.sqlite_bundle import SQLiteBundle, utc_now_iso
+from dsh_memgraph.domain.models import (
+    DayStatus,
+    DaySummary,
+    FactClaim,
+    MemoryEvent,
+    ProvenancePointer,
+    WatermarkRecord,
+)
+from dsh_memgraph.domain.ports import SummaryStorePort
+
+
+class SQLiteSummaryAdapter(SummaryStorePort):
+    def __init__(self, bundle: SQLiteBundle) -> None:
+        self._b = bundle
+
+    def get_watermark(self, source_path: str) -> WatermarkRecord | None:
+        with self._b.lock:
+            row = self._b.conn.execute(
+                "SELECT * FROM ingestion_watermarks WHERE source_path = ?",
+                (source_path,),
+            ).fetchone()
+            if not row:
+                return None
+            return WatermarkRecord(
+                source_path=row["source_path"],
+                file_mtime=float(row["file_mtime"]),
+                file_size=int(row["file_size"]),
+                last_line=int(row["last_line"]),
+                content_hash=row["content_hash"],
+                updated_at=row["updated_at"],
+            )
+
+    def upsert_watermark(self, record: WatermarkRecord) -> None:
+        with self._b.lock, self._b.conn:
+            self._b.conn.execute(
+                """
+                INSERT INTO ingestion_watermarks (source_path, file_mtime, file_size, last_line, content_hash, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_path) DO UPDATE SET
+                    file_mtime = excluded.file_mtime,
+                    file_size = excluded.file_size,
+                    last_line = excluded.last_line,
+                    content_hash = excluded.content_hash,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    record.source_path,
+                    record.file_mtime,
+                    record.file_size,
+                    record.last_line,
+                    record.content_hash,
+                    utc_now_iso(),
+                ),
+            )
+
+    def save_day_summary(self, summary: DaySummary) -> None:
+        now = utc_now_iso()
+        summary.updated_at = summary.updated_at or now
+        with self._b.lock, self._b.conn:
+            self._b.conn.execute(
+                """
+                INSERT INTO day_summaries (day, overview, source_files_json, record_count, status, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(day) DO UPDATE SET
+                    overview = excluded.overview,
+                    source_files_json = excluded.source_files_json,
+                    record_count = excluded.record_count,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    summary.day,
+                    summary.overview,
+                    json.dumps(sorted(set(summary.source_files)), ensure_ascii=False),
+                    summary.record_count,
+                    summary.status.value,
+                    summary.updated_at,
+                ),
+            )
+            self._b.conn.execute("DELETE FROM memory_events WHERE day = ?", (summary.day,))
+            for ev in summary.events:
+                ev.created_at = ev.created_at or now
+                ev.updated_at = now
+                self._b.conn.execute(
+                    """
+                    INSERT INTO memory_events (
+                        event_id, day, title, summary, occurred_at, importance,
+                        decisions_json, fact_claims_json, entities_json, related_paths_json,
+                        provenance_json, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ev.event_id,
+                        ev.day,
+                        ev.title,
+                        ev.summary,
+                        ev.occurred_at,
+                        ev.importance,
+                        json.dumps(ev.decisions, ensure_ascii=False),
+                        json.dumps([c.to_dict() for c in ev.fact_claims], ensure_ascii=False),
+                        json.dumps(ev.entities, ensure_ascii=False),
+                        json.dumps(ev.related_paths, ensure_ascii=False),
+                        json.dumps([p.to_dict() for p in ev.provenance], ensure_ascii=False),
+                        ev.created_at,
+                        ev.updated_at,
+                    ),
+                )
+
+    def get_day_summary(self, day: str) -> DaySummary | None:
+        with self._b.lock:
+            row = self._b.conn.execute("SELECT * FROM day_summaries WHERE day = ?", (day,)).fetchone()
+            if not row:
+                return None
+            return DaySummary(
+                day=row["day"],
+                overview=row["overview"],
+                events=self.list_events(day=day),
+                source_files=json.loads(row["source_files_json"]),
+                record_count=int(row["record_count"]),
+                status=DayStatus(row["status"]),
+                updated_at=row["updated_at"],
+            )
+
+    def list_day_summaries(self) -> list[DaySummary]:
+        with self._b.lock:
+            rows = self._b.conn.execute("SELECT day FROM day_summaries ORDER BY day DESC").fetchall()
+            out: list[DaySummary] = []
+            for r in rows:
+                ds = self.get_day_summary(r["day"])
+                if ds is not None:
+                    out.append(ds)
+            return out
+
+    def get_event(self, event_id: str) -> MemoryEvent | None:
+        with self._b.lock:
+            row = self._b.conn.execute("SELECT * FROM memory_events WHERE event_id = ?", (event_id,)).fetchone()
+            return self._row_to_event(row) if row else None
+
+    def list_events(self, day: str | None = None) -> list[MemoryEvent]:
+        with self._b.lock:
+            if day:
+                rows = self._b.conn.execute(
+                    "SELECT * FROM memory_events WHERE day = ? ORDER BY importance DESC, event_id ASC",
+                    (day,),
+                ).fetchall()
+            else:
+                rows = self._b.conn.execute(
+                    "SELECT * FROM memory_events ORDER BY day DESC, importance DESC"
+                ).fetchall()
+            return [self._row_to_event(r) for r in rows]
+
+    @staticmethod
+    def _row_to_event(row: sqlite3.Row) -> MemoryEvent:
+        return MemoryEvent(
+            event_id=row["event_id"],
+            day=row["day"],
+            title=row["title"],
+            summary=row["summary"],
+            occurred_at=row["occurred_at"],
+            importance=float(row["importance"]),
+            decisions=json.loads(row["decisions_json"]),
+            fact_claims=[FactClaim.from_dict(c) for c in json.loads(row["fact_claims_json"])],
+            entities=json.loads(row["entities_json"]),
+            related_paths=json.loads(row["related_paths_json"]),
+            provenance=[ProvenancePointer.from_dict(p) for p in json.loads(row["provenance_json"])],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
