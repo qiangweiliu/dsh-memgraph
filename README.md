@@ -45,9 +45,18 @@ dsh-memgraph query "当前项目的 Valkey 迁移方案？" --cwd D:/workspace/a
 dsh-memgraph query "alpha-api 之前用的是什么缓存？" --include-invalidated --hydrate
 dsh-memgraph detail evt:2026-12-26:xxxxxxxxxx
 dsh-memgraph export-graph
-dsh-memgraph mcp
 dsh-memgraph serve --host 127.0.0.1 --port 18765
+# 多会话推荐：MCP 代理模式（转发至共享 LocalHTTPDaemon，零多进程锁竞争）
+dsh-memgraph mcp --daemon-url http://127.0.0.1:18765 --session-id sess-1
 ```
+
+### 多会话并发安全设计
+
+当多个 `dsh` 会话/窗口同时使用插件时：
+
+- **共享守护进程 + MCP 代理模式**：启动单个 `dsh-memgraph serve`，各 DSH 会话使用 `dsh-memgraph mcp --daemon-url http://127.0.0.1:18765`（或环境变量 `DSH_MEMGRAPH_DAEMON_URL`）转发请求，避免多进程重复拉起文件监听与锁争抢。
+- **SQLite WAL + `BEGIN IMMEDIATE` 原子写 + 写通道串行化**：所有写操作通过 `BEGIN IMMEDIATE` 显式写事务、`busy_timeout=15000` 及单写互斥锁保护，只读 `query()` 无锁并发，每日 Markdown 导出采用临时文件 + `os.replace` 原子替换。
+- **会话级遥测与 UI 隔离**：支持通过 `session_id`（JSON 参数 / 查询参数 / `X-DSH-Session-Id` / `Mcp-Session-Id`）按会话过滤 `/status`、`/traces`、`/events` SSE 推送及 `/ui` 顶部会话切换器，多窗口互不串台。
 
 ### 实时执行流程 UI 与 DSH 侧边栏按钮
 

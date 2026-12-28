@@ -39,8 +39,8 @@ class SQLiteSummaryAdapter(SummaryStorePort):
             )
 
     def upsert_watermark(self, record: WatermarkRecord) -> None:
-        with self._b.lock, self._b.conn:
-            self._b.conn.execute(
+        with self._b.write_transaction() as conn:
+            conn.execute(
                 """
                 INSERT INTO ingestion_watermarks (source_path, file_mtime, file_size, last_line, content_hash, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?)
@@ -64,8 +64,8 @@ class SQLiteSummaryAdapter(SummaryStorePort):
     def save_day_summary(self, summary: DaySummary) -> None:
         now = utc_now_iso()
         summary.updated_at = summary.updated_at or now
-        with self._b.lock, self._b.conn:
-            self._b.conn.execute(
+        with self._b.write_transaction() as conn:
+            conn.execute(
                 """
                 INSERT INTO day_summaries (day, overview, source_files_json, record_count, status, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?)

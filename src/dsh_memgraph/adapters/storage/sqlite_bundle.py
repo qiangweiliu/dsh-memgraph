@@ -1,11 +1,13 @@
-"""L3: Shared thread-safe SQLite connection manager & v2 schema (WAL + bi-temporal + FTS5 + vectors)."""
+"""L3: Shared thread-safe SQLite connection manager with WAL + busy_timeout + BEGIN IMMEDIATE."""
 
 from __future__ import annotations
 
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Iterator
 
 
 def utc_now_iso() -> str:
@@ -13,26 +15,58 @@ def utc_now_iso() -> str:
 
 
 class SQLiteBundle:
-    """Owns the shared SQLite connection and initializes all v2 tables & indices."""
+    """Owns the SQLite connection with multi-process safe WAL, busy_timeout, and BEGIN IMMEDIATE."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, busy_timeout_ms: int = 15000) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
-        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._tx_depth = 0
+        # Delegate lock waiting to SQLite's native busy_timeout and manage transactions explicitly
+        self.conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=0.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
         self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL;")
-        self.conn.execute("PRAGMA foreign_keys=ON;")
+        self.conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)};")
+        self.conn.execute("PRAGMA journal_mode = WAL;")
+        self.conn.execute("PRAGMA synchronous = NORMAL;")
+        self.conn.execute("PRAGMA foreign_keys = ON;")
         self.fts5_enabled = False
         self._init_schema()
+
+    @contextmanager
+    def write_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Acquire RLock and an explicit SQLite BEGIN IMMEDIATE write transaction (re-entrant)."""
+        with self.lock:
+            is_outer = self._tx_depth == 0
+            if is_outer:
+                self.conn.execute("BEGIN IMMEDIATE")
+            self._tx_depth += 1
+            try:
+                yield self.conn
+            except Exception:
+                self._tx_depth -= 1
+                if is_outer:
+                    try:
+                        self.conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                raise
+            else:
+                self._tx_depth -= 1
+                if is_outer:
+                    self.conn.execute("COMMIT")
 
     def close(self) -> None:
         with self.lock:
             self.conn.close()
 
     def _init_schema(self) -> None:
-        with self.lock, self.conn:
-            self.conn.executescript(
+        with self.write_transaction() as conn:
+            conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ingestion_watermarks (
                     source_path TEXT PRIMARY KEY,
@@ -42,7 +76,10 @@ class SQLiteBundle:
                     content_hash TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL
                 );
-
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS day_summaries (
                     day TEXT PRIMARY KEY,
                     overview TEXT NOT NULL,
@@ -51,7 +88,10 @@ class SQLiteBundle:
                     status TEXT NOT NULL DEFAULT 'active',
                     updated_at TEXT NOT NULL
                 );
-
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS memory_events (
                     event_id TEXT PRIMARY KEY,
                     day TEXT NOT NULL,
@@ -68,8 +108,11 @@ class SQLiteBundle:
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY (day) REFERENCES day_summaries(day) ON DELETE CASCADE
                 );
-                CREATE INDEX IF NOT EXISTS idx_events_day ON memory_events(day);
-
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_events_day ON memory_events(day);")
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS directories (
                     dir_id TEXT PRIMARY KEY,
                     path TEXT NOT NULL UNIQUE,
@@ -84,9 +127,12 @@ class SQLiteBundle:
                     exists_flag INTEGER NOT NULL DEFAULT 1,
                     updated_at TEXT NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_dir_root ON directories(root_path);
-                CREATE INDEX IF NOT EXISTS idx_dir_inode ON directories(inode, root_path);
-
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_dir_root ON directories(root_path);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_dir_inode ON directories(inode, root_path);")
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS graph_nodes (
                     node_id TEXT PRIMARY KEY,
                     node_type TEXT NOT NULL,
@@ -98,11 +144,14 @@ class SQLiteBundle:
                     properties_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_nodes_type ON graph_nodes(node_type);
-                CREATE INDEX IF NOT EXISTS idx_nodes_scope ON graph_nodes(scope);
-                CREATE INDEX IF NOT EXISTS idx_nodes_project ON graph_nodes(project_id);
-                CREATE INDEX IF NOT EXISTS idx_nodes_day ON graph_nodes(day);
-
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_nodes_type ON graph_nodes(node_type);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_nodes_scope ON graph_nodes(scope);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_nodes_project ON graph_nodes(project_id);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_nodes_day ON graph_nodes(day);")
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS graph_edges (
                     edge_id TEXT PRIMARY KEY,
                     source_id TEXT NOT NULL,
@@ -121,11 +170,14 @@ class SQLiteBundle:
                     FOREIGN KEY (source_id) REFERENCES graph_nodes(node_id) ON DELETE CASCADE,
                     FOREIGN KEY (target_id) REFERENCES graph_nodes(node_id) ON DELETE CASCADE
                 );
-                CREATE INDEX IF NOT EXISTS idx_edges_source ON graph_edges(source_id);
-                CREATE INDEX IF NOT EXISTS idx_edges_target ON graph_edges(target_id);
-                CREATE INDEX IF NOT EXISTS idx_edges_type ON graph_edges(edge_type);
-                CREATE INDEX IF NOT EXISTS idx_edges_valid ON graph_edges(invalid_at, archived);
-
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_edges_source ON graph_edges(source_id);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_edges_target ON graph_edges(target_id);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_edges_type ON graph_edges(edge_type);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_edges_valid ON graph_edges(invalid_at, archived);")
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS communities (
                     community_id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
@@ -134,7 +186,10 @@ class SQLiteBundle:
                     project_ids_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
-
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS search_docs (
                     node_id TEXT PRIMARY KEY,
                     node_type TEXT NOT NULL,
@@ -146,9 +201,12 @@ class SQLiteBundle:
                     tokens_text TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_sdocs_project ON search_docs(project_id);
-                CREATE INDEX IF NOT EXISTS idx_sdocs_day ON search_docs(day);
-
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_sdocs_project ON search_docs(project_id);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_sdocs_day ON search_docs(day);")
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS search_vectors (
                     node_id TEXT PRIMARY KEY,
                     embedding_json TEXT NOT NULL,
@@ -159,7 +217,7 @@ class SQLiteBundle:
                 """
             )
             try:
-                self.conn.execute(
+                conn.execute(
                     """
                     CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
                         node_id UNINDEXED,

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from typing import Any
+from contextlib import contextmanager
+from typing import Any, Iterator
 
 from dsh_memgraph.adapters.storage.sqlite_bundle import SQLiteBundle, utc_now_iso
 from dsh_memgraph.domain.models import (
@@ -22,11 +23,17 @@ class SQLiteGraphAdapter(GraphStorePort):
     def __init__(self, bundle: SQLiteBundle) -> None:
         self._b = bundle
 
+    @contextmanager
+    def atomic(self) -> Iterator[None]:
+        """Group multi-table graph + search index writes into one atomic BEGIN IMMEDIATE transaction."""
+        with self._b.write_transaction():
+            yield
+
     def upsert_node(self, node: GraphNode) -> None:
         now = utc_now_iso()
         node.updated_at = now
-        with self._b.lock, self._b.conn:
-            self._b.conn.execute(
+        with self._b.write_transaction() as conn:
+            conn.execute(
                 """
                 INSERT INTO graph_nodes (
                     node_id, node_type, label, scope, project_id, day, aliases_json, properties_json, updated_at
@@ -56,20 +63,20 @@ class SQLiteGraphAdapter(GraphStorePort):
             )
 
     def delete_node(self, node_id: str) -> None:
-        with self._b.lock, self._b.conn:
-            self._b.conn.execute("DELETE FROM graph_nodes WHERE node_id = ?", (node_id,))
+        with self._b.write_transaction() as conn:
+            conn.execute("DELETE FROM graph_nodes WHERE node_id = ?", (node_id,))
 
     def delete_nodes_by_day_events(self, day: str, keep_event_ids: set[str]) -> list[str]:
         removed: list[str] = []
-        with self._b.lock, self._b.conn:
-            rows = self._b.conn.execute(
+        with self._b.write_transaction() as conn:
+            rows = conn.execute(
                 "SELECT node_id FROM graph_nodes WHERE node_type = ? AND day = ?",
                 (NodeType.EVENT.value, day),
             ).fetchall()
             for r in rows:
                 nid = r["node_id"]
                 if nid not in keep_event_ids:
-                    self._b.conn.execute("DELETE FROM graph_nodes WHERE node_id = ?", (nid,))
+                    conn.execute("DELETE FROM graph_nodes WHERE node_id = ?", (nid,))
                     removed.append(nid)
         return removed
 
@@ -110,8 +117,8 @@ class SQLiteGraphAdapter(GraphStorePort):
         now = utc_now_iso()
         edge.created_at = edge.created_at or now
         edge.updated_at = now
-        with self._b.lock, self._b.conn:
-            self._b.conn.execute(
+        with self._b.write_transaction() as conn:
+            conn.execute(
                 """
                 INSERT INTO graph_edges (
                     edge_id, source_id, target_id, edge_type, scope, weight,
@@ -152,8 +159,8 @@ class SQLiteGraphAdapter(GraphStorePort):
             )
 
     def invalidate_edge(self, edge_id: str, invalid_at: str, expired_at: str) -> None:
-        with self._b.lock, self._b.conn:
-            self._b.conn.execute(
+        with self._b.write_transaction() as conn:
+            conn.execute(
                 """
                 UPDATE graph_edges
                 SET invalid_at = ?, expired_at = ?, updated_at = ?
@@ -163,8 +170,8 @@ class SQLiteGraphAdapter(GraphStorePort):
             )
 
     def archive_edge(self, edge_id: str, expired_at: str) -> None:
-        with self._b.lock, self._b.conn:
-            self._b.conn.execute(
+        with self._b.write_transaction() as conn:
+            conn.execute(
                 """
                 UPDATE graph_edges
                 SET archived = 1, expired_at = COALESCE(expired_at, ?), updated_at = ?
@@ -174,15 +181,15 @@ class SQLiteGraphAdapter(GraphStorePort):
             )
 
     def delete_edges_for_source(self, source_id: str, edge_types: set[EdgeType] | None = None) -> None:
-        with self._b.lock, self._b.conn:
+        with self._b.write_transaction() as conn:
             if edge_types:
                 placeholders = ",".join("?" for _ in edge_types)
-                self._b.conn.execute(
+                conn.execute(
                     f"DELETE FROM graph_edges WHERE source_id = ? AND edge_type IN ({placeholders})",
                     [source_id, *[et.value for et in edge_types]],
                 )
             else:
-                self._b.conn.execute("DELETE FROM graph_edges WHERE source_id = ?", (source_id,))
+                conn.execute("DELETE FROM graph_edges WHERE source_id = ?", (source_id,))
 
     def list_edges(
         self,
@@ -217,8 +224,8 @@ class SQLiteGraphAdapter(GraphStorePort):
     def save_community(self, community: CommunitySummary) -> None:
         now = utc_now_iso()
         community.updated_at = community.updated_at or now
-        with self._b.lock, self._b.conn:
-            self._b.conn.execute(
+        with self._b.write_transaction() as conn:
+            conn.execute(
                 """
                 INSERT INTO communities (community_id, title, summary, member_node_ids_json, project_ids_json, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?)
@@ -256,21 +263,21 @@ class SQLiteGraphAdapter(GraphStorePort):
 
     def merge_entity_nodes(self, canonical_id: str, duplicate_id: str, merged_aliases: list[str]) -> None:
         now = utc_now_iso()
-        with self._b.lock, self._b.conn:
-            self._b.conn.execute(
+        with self._b.write_transaction() as conn:
+            conn.execute(
                 "UPDATE graph_nodes SET aliases_json = ?, updated_at = ? WHERE node_id = ?",
                 (json.dumps(merged_aliases, ensure_ascii=False), now, canonical_id),
             )
             # Re-point incident edges from duplicate_id to canonical_id, avoiding self-loops
-            self._b.conn.execute(
+            conn.execute(
                 "UPDATE graph_edges SET source_id = ?, updated_at = ? WHERE source_id = ? AND target_id != ?",
                 (canonical_id, now, duplicate_id, canonical_id),
             )
-            self._b.conn.execute(
+            conn.execute(
                 "UPDATE graph_edges SET target_id = ?, updated_at = ? WHERE target_id = ? AND source_id != ?",
                 (canonical_id, now, duplicate_id, canonical_id),
             )
-            self._b.conn.execute("DELETE FROM graph_nodes WHERE node_id = ?", (duplicate_id,))
+            conn.execute("DELETE FROM graph_nodes WHERE node_id = ?", (duplicate_id,))
 
     def get_stats(self) -> dict[str, Any]:
         with self._b.lock:

@@ -11,9 +11,12 @@ from dsh_memgraph.app.config import (
     SummarizationConfig,
 )
 from dsh_memgraph.app.plugin import DshMemGraphPlugin
+from dsh_memgraph.domain.cancellation import CancellationToken
+from dsh_memgraph.domain.exceptions import OperationCancelledError
 
 __all__ = [
     "ArbitrationConfig",
+    "CancellationToken",
     "ConsolidationConfig",
     "DaemonConfig",
     "DirectoryConfig",
@@ -21,6 +24,7 @@ __all__ = [
     "EmbeddingConfig",
     "LLMConfig",
     "MemGraphConfig",
+    "OperationCancelledError",
     "SummarizationConfig",
 ]
 

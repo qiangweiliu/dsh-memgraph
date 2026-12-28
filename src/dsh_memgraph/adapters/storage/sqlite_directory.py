@@ -18,9 +18,9 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
     def upsert_directory(self, node: DirectoryNode) -> None:
         now = utc_now_iso()
         node.updated_at = now
-        with self._b.lock, self._b.conn:
+        with self._b.write_transaction() as conn:
             # Handle case where dir_id already exists under an old path (external rename via inode)
-            self._b.conn.execute(
+            conn.execute(
                 """
                 INSERT INTO directories (
                     dir_id, path, name, parent_path, root_path,
@@ -59,8 +59,8 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
     def mark_missing(self, root_path: str, active_paths: set[str]) -> list[DirectoryNode]:
         now = utc_now_iso()
         removed: list[DirectoryNode] = []
-        with self._b.lock, self._b.conn:
-            rows = self._b.conn.execute(
+        with self._b.write_transaction() as conn:
+            rows = conn.execute(
                 "SELECT * FROM directories WHERE root_path = ? AND exists_flag = 1",
                 (root_path,),
             ).fetchall()
@@ -79,8 +79,8 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
     def rename_directory(self, old_path: str, new_path: str) -> list[tuple[str, str, str]]:
         now = utc_now_iso()
         migrated: list[tuple[str, str, str]] = []
-        with self._b.lock, self._b.conn:
-            rows = self._b.conn.execute("SELECT * FROM directories WHERE exists_flag = 1").fetchall()
+        with self._b.write_transaction() as conn:
+            rows = conn.execute("SELECT * FROM directories WHERE exists_flag = 1").fetchall()
             for r in rows:
                 cur = r["path"]
                 if cur == old_path or cur.startswith(old_path + "/") or cur.startswith(old_path + "\\"):

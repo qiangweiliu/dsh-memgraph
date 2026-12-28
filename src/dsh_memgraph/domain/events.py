@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any
 
+from dsh_memgraph.domain.cancellation import CancellationToken
 from dsh_memgraph.domain.models import DaySummary, DirectoryNode
 
 
@@ -36,6 +37,7 @@ class DirectoryDelta:
     upserted: list[DirectoryNode] = field(default_factory=list)
     removed_dir_ids: list[str] = field(default_factory=list)
     full_sync: bool = False
+    cancel_token: CancellationToken | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -45,6 +47,7 @@ class SummarizationDelta:
     updated_days: list[DaySummary] = field(default_factory=list)
     sources_scanned: int = 0
     sources_changed: int = 0
+    cancel_token: CancellationToken | None = field(default=None, repr=False, compare=False)
 
     def to_report(self) -> dict[str, Any]:
         return {
@@ -80,6 +83,7 @@ class StageState(str, Enum):
     DONE = "done"
     ESCALATED = "escalated"
     SKIPPED = "skipped"
+    CANCELLED = "cancelled"
     ERROR = "error"
 
 
@@ -110,7 +114,8 @@ class ExecutionRunSnapshot:
     run_id: str
     pipeline: PipelineKind
     title: str
-    status: str = "running"         # "running" | "done" | "error"
+    session_id: str | None = None
+    status: str = "running"         # "running" | "done" | "cancelled" | "error"
     current_stage_id: str | None = None
     started_at: str = ""
     ended_at: str | None = None
@@ -125,6 +130,7 @@ class ExecutionRunSnapshot:
             "run_id": self.run_id,
             "pipeline": self.pipeline.value,
             "title": self.title,
+            "session_id": self.session_id,
             "status": self.status,
             "current_stage_id": self.current_stage_id,
             "started_at": self.started_at,

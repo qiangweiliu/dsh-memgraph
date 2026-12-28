@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 
 from dsh_memgraph.adapters.llm.openai_compat import (
@@ -44,6 +45,7 @@ class AppContainer:
     config: MemGraphConfig
     event_bus: EventBus
     trace_hub: ExecutionTraceHub
+    write_lock: threading.RLock
     sqlite_bundle: SQLiteBundle | None
     raw_memory: RawMemoryPort
     summary_store: SummaryStorePort
@@ -103,6 +105,7 @@ def build_container(
 
     bus = EventBus()
     trace_hub = ExecutionTraceHub()
+    write_lock = threading.RLock()
 
     delta_builder = OnlineDeltaGraphBuilder(
         graph_store=resolved_graph,
@@ -123,9 +126,17 @@ def build_container(
         observer=trace_hub,
     )
 
-    # Wire L1 -> EventBus -> L2A (incremental write channel)
-    bus.subscribe(DirectoryDelta, lambda delta: delta_builder.apply_directory_delta(delta))
-    bus.subscribe(SummarizationDelta, lambda delta: delta_builder.apply_summarization_delta(delta))
+    # Wire L1 -> EventBus -> L2A under the single-writer lock so live FS events never collide with sync/consolidate
+    def _on_dir_delta(delta: DirectoryDelta) -> None:
+        with write_lock:
+            delta_builder.apply_directory_delta(delta)
+
+    def _on_sum_delta(delta: SummarizationDelta) -> None:
+        with write_lock:
+            delta_builder.apply_summarization_delta(delta)
+
+    bus.subscribe(DirectoryDelta, _on_dir_delta)
+    bus.subscribe(SummarizationDelta, _on_sum_delta)
 
     summarization = SummarizationService(
         config=config.summarization,
@@ -158,6 +169,7 @@ def build_container(
         config=config,
         event_bus=bus,
         trace_hub=trace_hub,
+        write_lock=write_lock,
         sqlite_bundle=bundle,
         raw_memory=resolved_raw,
         summary_store=resolved_summary,

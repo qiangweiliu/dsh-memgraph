@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from dsh_memgraph.domain.cancellation import CancellationToken
 from dsh_memgraph.domain.config import MemGraphConfig
 from dsh_memgraph.app.container import AppContainer, build_container
 from dsh_memgraph.app.telemetry import (
@@ -12,6 +13,7 @@ from dsh_memgraph.app.telemetry import (
     SYNC_STAGE_DEFS,
 )
 from dsh_memgraph.domain.events import ConsolidationReport, PipelineKind, StageState
+from dsh_memgraph.domain.exceptions import OperationCancelledError
 from dsh_memgraph.domain.models import (
     CommunitySummary,
     DaySummary,
@@ -75,92 +77,147 @@ class DshMemGraphPlugin:
         self.close()
 
     def close(self) -> None:
+        self.cancel_all(reason="plugin_closed")
         self.container.close()
 
-    # ------------------------------------------------------------------
-    # Write Channel (L1 -> EventBus -> L2A)
-    # ------------------------------------------------------------------
-    def sync(self, force: bool = False, *, step_delay_ms: int = 0) -> dict[str, Any]:
-        """Run incremental directory reconciliation, daily summarization, and delta graph updates."""
-        hub = self.container.trace_hub
-        run_id = hub.start_run(
-            PipelineKind.SYNC,
-            title=f"增量同步 (force={force})",
-            stage_defs=SYNC_STAGE_DEFS,
-            step_delay_ms=step_delay_ms,
+    def cancel_execution(
+        self,
+        *,
+        run_id: str | None = None,
+        request_id: str | None = None,
+        session_id: str | None = None,
+        reason: str = "user_cancelled",
+    ) -> list[str]:
+        """Request cooperative cancellation of matching active runs."""
+        return self.container.trace_hub.cancel(
+            run_id=run_id,
+            request_id=request_id,
+            session_id=session_id,
+            reason=reason,
         )
-        try:
-            hub.update_stage(run_id, "s_trigger", StageState.RUNNING, summary="启动同步流水线")
-            hub.update_stage(run_id, "s_trigger", StageState.DONE, summary=f"force={force}")
 
-            hub.update_stage(run_id, "s_dir_scan", StageState.RUNNING, summary="扫描工作区目录树 & 项目根标记")
-            dir_report = self.container.directory.scan_all()
-            hub.update_stage(
-                run_id,
-                "s_dir_scan",
-                StageState.DONE,
-                summary=f"目录={dir_report['active_directories']} | 项目={dir_report['projects_detected']}",
-                metrics=dir_report,
+    def cancel_all(self, reason: str = "shutdown") -> list[str]:
+        """Request cooperative cancellation of all active runs (e.g. daemon shutdown)."""
+        return self.container.trace_hub.cancel(reason=reason)
+
+    # ------------------------------------------------------------------
+    # Write Channel (L1 -> EventBus -> L2A) — serialized via single-writer lock
+    # ------------------------------------------------------------------
+    def sync(
+        self,
+        force: bool = False,
+        *,
+        session_id: str | None = None,
+        request_id: str | None = None,
+        cancel_token: CancellationToken | None = None,
+        step_delay_ms: int = 0,
+    ) -> dict[str, Any]:
+        """Run incremental directory reconciliation, daily summarization, and delta graph updates."""
+        token = cancel_token or CancellationToken()
+        token.raise_if_cancelled("s_trigger", policy="watermark_preserved")
+        with self.container.write_lock:
+            hub = self.container.trace_hub
+            run_id = hub.start_run(
+                PipelineKind.SYNC,
+                title=f"增量同步 (force={force})",
+                stage_defs=SYNC_STAGE_DEFS,
+                step_delay_ms=step_delay_ms,
+                session_id=session_id,
             )
+            hub.register_cancellation(run_id, token, request_id=request_id)
+            try:
+                token.raise_if_cancelled("s_trigger", policy="watermark_preserved")
+                hub.update_stage(run_id, "s_trigger", StageState.RUNNING, summary="启动同步流水线")
+                hub.update_stage(run_id, "s_trigger", StageState.DONE, summary=f"force={force}")
 
-            hub.update_stage(run_id, "s_sum_sync", StageState.RUNNING, summary="检查水位线并按天提炼重要事件")
-            sum_delta = self.container.summarization.sync(force=force)
-            sum_report = sum_delta.to_report()
-            hub.update_stage(
-                run_id,
-                "s_sum_sync",
-                StageState.DONE,
-                summary=f"变更源={sum_report['sources_changed']} | 事件={sum_report['events_generated']}",
-                metrics=sum_report,
-            )
+                token.raise_if_cancelled("s_dir_scan", policy="watermark_preserved")
+                hub.update_stage(run_id, "s_dir_scan", StageState.RUNNING, summary="扫描工作区目录树 & 项目根标记")
+                dir_report = self.container.directory.scan_all(cancel_token=token)
+                hub.update_stage(
+                    run_id,
+                    "s_dir_scan",
+                    StageState.DONE,
+                    summary=f"目录={dir_report['active_directories']} | 项目={dir_report['projects_detected']}",
+                    metrics=dir_report,
+                )
 
-            hub.update_stage(run_id, "s_event_bus", StageState.RUNNING, summary="EventBus 已投递 Delta 至 L2A")
-            hub.update_stage(
-                run_id,
-                "s_event_bus",
-                StageState.DONE,
-                summary=f"投递目录/摘要 Delta (更新天数={len(sum_delta.updated_days)})",
-            )
+                token.raise_if_cancelled("s_sum_sync", policy="watermark_preserved")
+                hub.update_stage(run_id, "s_sum_sync", StageState.RUNNING, summary="检查水位线并按天提炼重要事件")
+                sum_delta = self.container.summarization.sync(force=force, cancel_token=token)
+                sum_report = sum_delta.to_report()
+                hub.update_stage(
+                    run_id,
+                    "s_sum_sync",
+                    StageState.DONE,
+                    summary=f"变更源={sum_report['sources_changed']} | 事件={sum_report['events_generated']}",
+                    metrics=sum_report,
+                )
 
-            stats = self.container.graph_store.get_stats()
-            hub.update_stage(run_id, "s_graph_delta", StageState.RUNNING, summary="增量更新双时态节点与边")
-            hub.update_stage(
-                run_id,
-                "s_graph_delta",
-                StageState.DONE,
-                summary=f"节点={stats['nodes_total']} | 活跃边={stats['edges_active_total']} | 失效边={stats['edges_invalidated']}",
-                metrics={
-                    "nodes_total": stats["nodes_total"],
-                    "edges_active_total": stats["edges_active_total"],
-                    "edges_invalidated": stats["edges_invalidated"],
-                },
-            )
+                hub.update_stage(run_id, "s_event_bus", StageState.RUNNING, summary="EventBus 已投递 Delta 至 L2A")
+                hub.update_stage(
+                    run_id,
+                    "s_event_bus",
+                    StageState.DONE,
+                    summary=f"投递目录/摘要 Delta (更新天数={len(sum_delta.updated_days)})",
+                )
 
-            hub.update_stage(run_id, "s_search_index", StageState.RUNNING, summary="刷新 FTS5 / 向量检索索引")
-            hub.update_stage(
-                run_id,
-                "s_search_index",
-                StageState.DONE,
-                summary=f"FTS5={'开启' if stats['fts5_enabled'] else '关闭'} | 向量={stats['indexed_vectors']}",
-                metrics={"fts5_enabled": stats["fts5_enabled"], "indexed_vectors": stats["indexed_vectors"]},
-            )
+                stats = self.container.graph_store.get_stats()
+                hub.update_stage(run_id, "s_graph_delta", StageState.RUNNING, summary="增量更新双时态节点与边")
+                hub.update_stage(
+                    run_id,
+                    "s_graph_delta",
+                    StageState.DONE,
+                    summary=f"节点={stats['nodes_total']} | 活跃边={stats['edges_active_total']} | 失效边={stats['edges_invalidated']}",
+                    metrics={
+                        "nodes_total": stats["nodes_total"],
+                        "edges_active_total": stats["edges_active_total"],
+                        "edges_invalidated": stats["edges_invalidated"],
+                    },
+                )
 
-            report: dict[str, Any] = {
-                "directory": dir_report,
-                "summarization": sum_report,
-                "graph": stats,
-                "run_id": run_id,
-            }
-            hub.update_stage(run_id, "s_done", StageState.DONE, summary="全量/增量同步完成")
-            hub.finish_run(run_id, status="done", result_summary={"events": sum_report["events_generated"], "nodes": stats["nodes_total"]})
-        except Exception as exc:
-            hub.update_stage(run_id, "s_done", StageState.ERROR, summary=str(exc))
-            hub.finish_run(run_id, status="error", result_summary={"error": str(exc)})
-            raise
+                hub.update_stage(run_id, "s_search_index", StageState.RUNNING, summary="刷新 FTS5 / 向量检索索引")
+                hub.update_stage(
+                    run_id,
+                    "s_search_index",
+                    StageState.DONE,
+                    summary=f"FTS5={'开启' if stats['fts5_enabled'] else '关闭'} | 向量={stats['indexed_vectors']}",
+                    metrics={"fts5_enabled": stats["fts5_enabled"], "indexed_vectors": stats["indexed_vectors"]},
+                )
 
-        if self.config.consolidation.auto_consolidate_on_sync:
-            report["consolidation"] = self.consolidate(step_delay_ms=step_delay_ms).to_dict()
-        return report
+                report: dict[str, Any] = {
+                    "directory": dir_report,
+                    "summarization": sum_report,
+                    "graph": stats,
+                    "run_id": run_id,
+                }
+                hub.update_stage(run_id, "s_done", StageState.DONE, summary="全量/增量同步完成")
+                hub.finish_run(
+                    run_id,
+                    status="done",
+                    result_summary={"events": sum_report["events_generated"], "nodes": stats["nodes_total"]},
+                )
+            except OperationCancelledError as exc:
+                hub.mark_cancelled(
+                    run_id,
+                    exc.stage or "s_sum_sync",
+                    policy=exc.policy,
+                    reason=exc.reason,
+                    partial_result=exc.partial_result,
+                )
+                raise
+            except Exception as exc:
+                hub.update_stage(run_id, "s_done", StageState.ERROR, summary=str(exc))
+                hub.finish_run(run_id, status="error", result_summary={"error": str(exc)})
+                raise
+
+            if self.config.consolidation.auto_consolidate_on_sync:
+                report["consolidation"] = self.consolidate(
+                    session_id=session_id,
+                    request_id=request_id,
+                    cancel_token=token,
+                    step_delay_ms=step_delay_ms,
+                ).to_dict()
+            return report
 
     def start_watching(self) -> str:
         return self.container.directory.start_watching()
@@ -169,35 +226,60 @@ class DshMemGraphPlugin:
         self.container.directory.stop_watching()
 
     # ------------------------------------------------------------------
-    # Consolidation Channel (L2C offline hygiene & community summaries)
+    # Consolidation Channel (L2C offline hygiene) — serialized via single-writer lock
     # ------------------------------------------------------------------
-    def consolidate(self, *, step_delay_ms: int = 0) -> ConsolidationReport:
-        hub = self.container.trace_hub
-        run_id = hub.start_run(
-            PipelineKind.CONSOLIDATE,
-            title="后台图谱治理 (Consolidation)",
-            stage_defs=CONSOLIDATE_STAGE_DEFS,
-            step_delay_ms=step_delay_ms,
-        )
-        try:
-            hub.update_stage(run_id, "c_trigger", StageState.RUNNING, summary="启动 L2C 治理管线")
-            hub.update_stage(run_id, "c_trigger", StageState.DONE, summary="准备执行消歧/聚类/衰减")
-            report = self.container.consolidation.run()
-            hub.update_stage(run_id, "c_done", StageState.DONE, summary="图谱治理完成", metrics=report.to_dict())
-            hub.finish_run(run_id, status="done", result_summary=report.to_dict())
-            return report
-        except Exception as exc:
-            hub.update_stage(run_id, "c_done", StageState.ERROR, summary=str(exc))
-            hub.finish_run(run_id, status="error", result_summary={"error": str(exc)})
-            raise
+    def consolidate(
+        self,
+        *,
+        session_id: str | None = None,
+        request_id: str | None = None,
+        cancel_token: CancellationToken | None = None,
+        step_delay_ms: int = 0,
+    ) -> ConsolidationReport:
+        token = cancel_token or CancellationToken()
+        token.raise_if_cancelled("c_trigger", policy="checkpoint_paused")
+        with self.container.write_lock:
+            hub = self.container.trace_hub
+            run_id = hub.start_run(
+                PipelineKind.CONSOLIDATE,
+                title="后台图谱治理 (Consolidation)",
+                stage_defs=CONSOLIDATE_STAGE_DEFS,
+                step_delay_ms=step_delay_ms,
+                session_id=session_id,
+            )
+            hub.register_cancellation(run_id, token, request_id=request_id)
+            try:
+                token.raise_if_cancelled("c_trigger", policy="checkpoint_paused")
+                hub.update_stage(run_id, "c_trigger", StageState.RUNNING, summary="启动 L2C 治理管线")
+                hub.update_stage(run_id, "c_trigger", StageState.DONE, summary="准备执行消歧/聚类/衰减")
+                report = self.container.consolidation.run(cancel_token=token)
+                hub.update_stage(run_id, "c_done", StageState.DONE, summary="图谱治理完成", metrics=report.to_dict())
+                hub.finish_run(run_id, status="done", result_summary=report.to_dict())
+                return report
+            except OperationCancelledError as exc:
+                hub.mark_cancelled(
+                    run_id,
+                    exc.stage or "c_entity",
+                    policy=exc.policy,
+                    reason=exc.reason,
+                    partial_result=exc.partial_result,
+                )
+                raise
+            except Exception as exc:
+                hub.update_stage(run_id, "c_done", StageState.ERROR, summary=str(exc))
+                hub.finish_run(run_id, status="error", result_summary={"error": str(exc)})
+                raise
 
     # ------------------------------------------------------------------
-    # Read Channel (L4 strictly read-only arbitration & multi-arm retrieval)
+    # Read Channel (L4 strictly read-only) — lock-free concurrent execution under SQLite WAL
     # ------------------------------------------------------------------
     def query(
         self,
         query: str,
         *,
+        session_id: str | None = None,
+        request_id: str | None = None,
+        cancel_token: CancellationToken | None = None,
         cwd: str | None = None,
         active_project: str | None = None,
         active_day: str | None = None,
@@ -209,6 +291,7 @@ class DshMemGraphPlugin:
         force_strategy: QueryStrategy | str | None = None,
         step_delay_ms: int = 0,
     ) -> QueryResult:
+        token = cancel_token or CancellationToken()
         parsed_strategy: QueryStrategy | None = None
         if isinstance(force_strategy, QueryStrategy):
             parsed_strategy = force_strategy
@@ -217,6 +300,7 @@ class DshMemGraphPlugin:
 
         ctx = QueryContext(
             query=query,
+            session_id=session_id,
             cwd=cwd,
             active_project=active_project,
             active_day=active_day,
@@ -226,6 +310,7 @@ class DshMemGraphPlugin:
             hydrate_context_lines=hydrate_context_lines,
             top_k=top_k,
             force_strategy=parsed_strategy,
+            cancel_token=token,
         )
         hub = self.container.trace_hub
         run_id = hub.start_run(
@@ -233,14 +318,17 @@ class DshMemGraphPlugin:
             title=query[:60],
             stage_defs=QUERY_STAGE_DEFS,
             step_delay_ms=step_delay_ms,
+            session_id=session_id,
         )
+        hub.register_cancellation(run_id, token, request_id=request_id)
         try:
+            token.raise_if_cancelled("q_request", policy="immediate_abort")
             hub.update_stage(
                 run_id,
                 "q_request",
                 StageState.DONE,
                 summary=f"query='{query[:40]}'",
-                metrics={"cwd": cwd, "top_k": top_k, "hydrate": hydrate},
+                metrics={"session_id": session_id, "cwd": cwd, "top_k": top_k, "hydrate": hydrate},
             )
             result = self.container.retrieval.query(ctx)
             hub.update_stage(
@@ -264,19 +352,28 @@ class DshMemGraphPlugin:
                 },
             )
             return result
+        except OperationCancelledError as exc:
+            hub.mark_cancelled(
+                run_id,
+                exc.stage or "q_request",
+                policy=exc.policy,
+                reason=exc.reason,
+                partial_result=exc.partial_result,
+            )
+            raise
         except Exception as exc:
             hub.update_stage(run_id, "q_output", StageState.ERROR, summary=str(exc))
             hub.finish_run(run_id, status="error", result_summary={"error": str(exc)})
             raise
 
     # ------------------------------------------------------------------
-    # Execution Telemetry Queries (for UI & DSH Sidebar Badge)
+    # Execution Telemetry Queries (session-scoped for multi-session DSH UI)
     # ------------------------------------------------------------------
-    def get_execution_status(self) -> dict[str, Any]:
-        return self.container.trace_hub.get_status()
+    def get_execution_status(self, session_id: str | None = None) -> dict[str, Any]:
+        return self.container.trace_hub.get_status(session_id=session_id)
 
-    def list_execution_runs(self, limit: int = 30) -> list[dict[str, Any]]:
-        return self.container.trace_hub.list_runs(limit=limit)
+    def list_execution_runs(self, limit: int = 30, session_id: str | None = None) -> list[dict[str, Any]]:
+        return self.container.trace_hub.list_runs(limit=limit, session_id=session_id)
 
     def get_execution_run(self, run_id: str) -> dict[str, Any] | None:
         return self.container.trace_hub.get_run(run_id)

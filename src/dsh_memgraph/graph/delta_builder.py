@@ -7,6 +7,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any
 
+from dsh_memgraph.domain.cancellation import NEVER_CANCELLED
 from dsh_memgraph.domain.events import DirectoryDelta, SummarizationDelta
 from dsh_memgraph.domain.models import (
     DirectoryNode,
@@ -72,7 +73,10 @@ class OnlineDeltaGraphBuilder:
         self.temporal = TemporalConflictResolver(graph_store)
 
     def apply_directory_delta(self, delta: DirectoryDelta) -> dict[str, Any]:
-        """Incrementally reconcile directory/project nodes and structural edges."""
+        """Incrementally reconcile directory/project nodes and structural edges atomically."""
+        token = delta.cancel_token or NEVER_CANCELLED
+        token.raise_if_cancelled("s_graph_delta", policy="atomic_shield_boundary")
+
         now = _utc_now_iso()
         all_dirs = self.directory_store.list_directories(only_existing=True)
         dir_by_path: dict[str, DirectoryNode] = {d.path: d for d in all_dirs}
@@ -80,123 +84,131 @@ class OnlineDeltaGraphBuilder:
             d.path: project_node_id(d.dir_id) for d in all_dirs if d.is_project
         }
 
-        # Remove disappeared directories from graph and search index
-        for removed_id in delta.removed_dir_ids:
-            self.graph_store.delete_node(removed_id)
-            self.search_index.delete_document(removed_id)
-            possible_proj = project_node_id(removed_id)
-            if self.graph_store.get_node(possible_proj) is not None:
-                self.graph_store.delete_node(possible_proj)
-                self.search_index.delete_document(possible_proj)
+        with token.shield(), self.graph_store.atomic():
+            # Remove disappeared directories from graph and search index
+            for removed_id in delta.removed_dir_ids:
+                self.graph_store.delete_node(removed_id)
+                self.search_index.delete_document(removed_id)
+                possible_proj = project_node_id(removed_id)
+                if self.graph_store.get_node(possible_proj) is not None:
+                    self.graph_store.delete_node(possible_proj)
+                    self.search_index.delete_document(possible_proj)
 
-        target_dirs = all_dirs if delta.full_sync else delta.upserted
-        seen_ws: set[str] = set()
+            target_dirs = all_dirs if delta.full_sync else delta.upserted
+            seen_ws: set[str] = set()
 
-        for entry in target_dirs:
-            ws_id = workspace_node_id(entry.root_path)
-            if ws_id not in seen_ws:
-                seen_ws.add(ws_id)
-                self.graph_store.upsert_node(
-                    GraphNode(
-                        node_id=ws_id,
-                        node_type=NodeType.WORKSPACE,
-                        label=entry.root_path,
-                        scope=RelationScope.GLOBAL,
-                        properties={"path": entry.root_path},
+            for entry in target_dirs:
+                ws_id = workspace_node_id(entry.root_path)
+                if ws_id not in seen_ws:
+                    seen_ws.add(ws_id)
+                    self.graph_store.upsert_node(
+                        GraphNode(
+                            node_id=ws_id,
+                            node_type=NodeType.WORKSPACE,
+                            label=entry.root_path,
+                            scope=RelationScope.GLOBAL,
+                            properties={"path": entry.root_path},
+                        )
                     )
-                )
 
-            if entry.is_project:
-                pid = project_node_id(entry.dir_id)
-                proj_id_by_root[entry.path] = pid
-                proj_node = GraphNode(
-                    node_id=pid,
-                    node_type=NodeType.PROJECT,
+                if entry.is_project:
+                    pid = project_node_id(entry.dir_id)
+                    proj_id_by_root[entry.path] = pid
+                    proj_node = GraphNode(
+                        node_id=pid,
+                        node_type=NodeType.PROJECT,
+                        label=entry.name,
+                        scope=RelationScope.GLOBAL,
+                        project_id=pid,
+                        properties={
+                            "path": entry.path,
+                            "dir_id": entry.dir_id,
+                            "markers": entry.project_markers,
+                        },
+                    )
+                    self.graph_store.upsert_node(proj_node)
+                    self._index_node(proj_node, body=f"project {entry.name} {entry.path} {' '.join(entry.project_markers)}")
+                    self.graph_store.upsert_edge(
+                        TemporalGraphEdge(
+                            edge_id=make_edge_id(ws_id, EdgeType.PARENT_OF, pid),
+                            source_id=ws_id,
+                            target_id=pid,
+                            edge_type=EdgeType.PARENT_OF,
+                            scope=RelationScope.GLOBAL,
+                            weight=1.0,
+                            valid_at=now,
+                            created_at=now,
+                        )
+                    )
+
+                pid = proj_id_by_root.get(entry.project_root or "")
+                scope = RelationScope.LOCAL if pid else RelationScope.GLOBAL
+                dir_node = GraphNode(
+                    node_id=entry.dir_id,
+                    node_type=NodeType.DIRECTORY,
                     label=entry.name,
-                    scope=RelationScope.GLOBAL,
+                    scope=scope,
                     project_id=pid,
                     properties={
                         "path": entry.path,
-                        "dir_id": entry.dir_id,
-                        "markers": entry.project_markers,
+                        "root_path": entry.root_path,
+                        "is_project": entry.is_project,
+                        "project_root": entry.project_root,
+                        "depth": entry.depth,
                     },
                 )
-                self.graph_store.upsert_node(proj_node)
-                self._index_node(proj_node, body=f"project {entry.name} {entry.path} {' '.join(entry.project_markers)}")
-                self.graph_store.upsert_edge(
-                    TemporalGraphEdge(
-                        edge_id=make_edge_id(ws_id, EdgeType.PARENT_OF, pid),
-                        source_id=ws_id,
-                        target_id=pid,
-                        edge_type=EdgeType.PARENT_OF,
-                        scope=RelationScope.GLOBAL,
-                        weight=1.0,
-                        valid_at=now,
-                        created_at=now,
-                    )
-                )
+                self.graph_store.upsert_node(dir_node)
+                self._index_node(dir_node, body=f"directory {entry.name} {entry.path}")
 
-            pid = proj_id_by_root.get(entry.project_root or "")
-            scope = RelationScope.LOCAL if pid else RelationScope.GLOBAL
-            dir_node = GraphNode(
-                node_id=entry.dir_id,
-                node_type=NodeType.DIRECTORY,
-                label=entry.name,
-                scope=scope,
-                project_id=pid,
-                properties={
-                    "path": entry.path,
-                    "root_path": entry.root_path,
-                    "is_project": entry.is_project,
-                    "project_root": entry.project_root,
-                    "depth": entry.depth,
-                },
-            )
-            self.graph_store.upsert_node(dir_node)
-            self._index_node(dir_node, body=f"directory {entry.name} {entry.path}")
-
-            # Refresh structural parent/project edges for this directory
-            self.graph_store.delete_edges_for_source(entry.dir_id, {EdgeType.BELONGS_TO})
-            if pid:
-                self.graph_store.upsert_edge(
-                    TemporalGraphEdge(
-                        edge_id=make_edge_id(entry.dir_id, EdgeType.BELONGS_TO, pid),
-                        source_id=entry.dir_id,
-                        target_id=pid,
-                        edge_type=EdgeType.BELONGS_TO,
-                        scope=RelationScope.LOCAL,
-                        weight=1.0,
-                        valid_at=now,
-                        created_at=now,
+                # Refresh structural parent/project edges for this directory
+                self.graph_store.delete_edges_for_source(entry.dir_id, {EdgeType.BELONGS_TO})
+                if pid:
+                    self.graph_store.upsert_edge(
+                        TemporalGraphEdge(
+                            edge_id=make_edge_id(entry.dir_id, EdgeType.BELONGS_TO, pid),
+                            source_id=entry.dir_id,
+                            target_id=pid,
+                            edge_type=EdgeType.BELONGS_TO,
+                            scope=RelationScope.LOCAL,
+                            weight=1.0,
+                            valid_at=now,
+                            created_at=now,
+                        )
                     )
-                )
-            if entry.parent_path and entry.parent_path in dir_by_path:
-                parent_entry = dir_by_path[entry.parent_path]
-                edge_scope = (
-                    RelationScope.LOCAL
-                    if pid and parent_entry.project_root == entry.project_root
-                    else RelationScope.GLOBAL
-                )
-                self.graph_store.upsert_edge(
-                    TemporalGraphEdge(
-                        edge_id=make_edge_id(parent_entry.dir_id, EdgeType.PARENT_OF, entry.dir_id),
-                        source_id=parent_entry.dir_id,
-                        target_id=entry.dir_id,
-                        edge_type=EdgeType.PARENT_OF,
-                        scope=edge_scope,
-                        weight=0.9,
-                        valid_at=now,
-                        created_at=now,
+                if entry.parent_path and entry.parent_path in dir_by_path:
+                    parent_entry = dir_by_path[entry.parent_path]
+                    edge_scope = (
+                        RelationScope.LOCAL
+                        if pid and parent_entry.project_root == entry.project_root
+                        else RelationScope.GLOBAL
                     )
-                )
+                    self.graph_store.upsert_edge(
+                        TemporalGraphEdge(
+                            edge_id=make_edge_id(parent_entry.dir_id, EdgeType.PARENT_OF, entry.dir_id),
+                            source_id=parent_entry.dir_id,
+                            target_id=entry.dir_id,
+                            edge_type=EdgeType.PARENT_OF,
+                            scope=edge_scope,
+                            weight=0.9,
+                            valid_at=now,
+                            created_at=now,
+                        )
+                    )
 
+        token.raise_if_cancelled("s_graph_delta", policy="atomic_shield_boundary")
         return self.graph_store.get_stats()
 
     def apply_summarization_delta(self, delta: SummarizationDelta) -> dict[str, Any]:
-        """Incrementally update Day, Event, Entity nodes, temporal claims, and search indices."""
+        """Incrementally update Day, Event, Entity nodes, temporal claims, and search indices.
+
+        Each DaySummary commits inside a shielded atomic SQLite transaction so an interruption
+        mid-day never produces torn nodes/edges/FTS5 indices; cancellation takes effect cleanly
+        at the boundary between days (with upstream watermarks still un-advanced for auto-resume).
+        """
         if not delta.updated_days:
             return self.graph_store.get_stats()
 
+        token = delta.cancel_token or NEVER_CANCELLED
         now = _utc_now_iso()
         directories = self.directory_store.list_directories(only_existing=True)
         proj_id_by_root: dict[str, str] = {
@@ -206,158 +218,175 @@ class OnlineDeltaGraphBuilder:
             d.name.lower(): project_node_id(d.dir_id) for d in directories if d.is_project
         }
 
-        touched_entities: set[str] = set()
+        committed_days: list[str] = []
 
         for day_summary in delta.updated_days:
-            day_node_id = f"day:{day_summary.day}"
-            day_node = GraphNode(
-                node_id=day_node_id,
-                node_type=NodeType.DAY,
-                label=day_summary.day,
-                scope=RelationScope.GLOBAL,
-                day=day_summary.day,
-                properties={
-                    "overview": day_summary.overview,
-                    "record_count": day_summary.record_count,
-                    "event_count": len(day_summary.events),
-                    "status": day_summary.status.value,
-                    "source_files": day_summary.source_files,
-                },
+            token.raise_if_cancelled(
+                "s_graph_delta",
+                policy="atomic_shield_boundary",
+                partial_result={"days_committed": list(committed_days)},
             )
-            self.graph_store.upsert_node(day_node)
-            self._index_node(day_node, body=f"{day_summary.day} {day_summary.overview}")
+            day_touched_entities: set[str] = set()
 
-            keep_ids = {ev.event_id for ev in day_summary.events}
-            removed_ev_ids = self.graph_store.delete_nodes_by_day_events(day_summary.day, keep_ids)
-            for rid in removed_ev_ids:
-                self.search_index.delete_document(rid)
-
-            for ev in day_summary.events:
-                matched_dirs = self._match_event_directories(ev, directories)
-                matched_proj_ids = {
-                    proj_id_by_root[d.project_root]
-                    for d in matched_dirs
-                    if d.project_root and d.project_root in proj_id_by_root
-                }
-                primary_proj_id = next(iter(matched_proj_ids)) if len(matched_proj_ids) == 1 else None
-                ev_scope = RelationScope.LOCAL if primary_proj_id else RelationScope.GLOBAL
-
-                ev_node = GraphNode(
-                    node_id=ev.event_id,
-                    node_type=NodeType.EVENT,
-                    label=ev.title,
-                    scope=ev_scope,
-                    project_id=primary_proj_id,
-                    day=ev.day,
+            with token.shield(), self.graph_store.atomic():
+                day_node_id = f"day:{day_summary.day}"
+                day_node = GraphNode(
+                    node_id=day_node_id,
+                    node_type=NodeType.DAY,
+                    label=day_summary.day,
+                    scope=RelationScope.GLOBAL,
+                    day=day_summary.day,
                     properties={
-                        "title": ev.title,
-                        "summary": ev.summary,
-                        "occurred_at": ev.occurred_at,
-                        "importance": ev.importance,
-                        "decisions": ev.decisions,
-                        "fact_claims": [c.to_dict() for c in ev.fact_claims],
-                        "entities": ev.entities,
-                        "related_paths": ev.related_paths,
-                        "provenance": [p.to_dict() for p in ev.provenance],
+                        "overview": day_summary.overview,
+                        "record_count": day_summary.record_count,
+                        "event_count": len(day_summary.events),
+                        "status": day_summary.status.value,
+                        "source_files": day_summary.source_files,
                     },
                 )
-                self.graph_store.upsert_node(ev_node)
-                body = " ".join(
-                    [
-                        ev.title,
-                        ev.summary,
-                        " ".join(ev.decisions),
-                        " ".join(ev.entities),
-                        " ".join(ev.related_paths),
-                    ]
-                )
-                self._index_node(ev_node, body=body)
+                self.graph_store.upsert_node(day_node)
+                self._index_node(day_node, body=f"{day_summary.day} {day_summary.overview}")
 
-                # Refresh non-temporal attachment edges for this event
-                self.graph_store.delete_edges_for_source(
-                    ev.event_id,
-                    {EdgeType.OCCURRED_ON, EdgeType.INVOLVES_DIR, EdgeType.BELONGS_TO, EdgeType.MENTIONS},
-                )
+                keep_ids = {ev.event_id for ev in day_summary.events}
+                removed_ev_ids = self.graph_store.delete_nodes_by_day_events(day_summary.day, keep_ids)
+                for rid in removed_ev_ids:
+                    self.search_index.delete_document(rid)
 
-                # Event -> Day (GLOBAL timeline)
-                self.graph_store.upsert_edge(
-                    TemporalGraphEdge(
-                        edge_id=make_edge_id(ev.event_id, EdgeType.OCCURRED_ON, day_node_id),
-                        source_id=ev.event_id,
-                        target_id=day_node_id,
-                        edge_type=EdgeType.OCCURRED_ON,
-                        scope=RelationScope.GLOBAL,
-                        weight=round(0.6 + 0.4 * ev.importance, 3),
-                        valid_at=ev.occurred_at,
-                        created_at=now,
+                for ev in day_summary.events:
+                    matched_dirs = self._match_event_directories(ev, directories)
+                    matched_proj_ids = {
+                        proj_id_by_root[d.project_root]
+                        for d in matched_dirs
+                        if d.project_root and d.project_root in proj_id_by_root
+                    }
+                    primary_proj_id = next(iter(matched_proj_ids)) if len(matched_proj_ids) == 1 else None
+                    ev_scope = RelationScope.LOCAL if primary_proj_id else RelationScope.GLOBAL
+
+                    ev_node = GraphNode(
+                        node_id=ev.event_id,
+                        node_type=NodeType.EVENT,
+                        label=ev.title,
+                        scope=ev_scope,
+                        project_id=primary_proj_id,
+                        day=ev.day,
+                        properties={
+                            "title": ev.title,
+                            "summary": ev.summary,
+                            "occurred_at": ev.occurred_at,
+                            "importance": ev.importance,
+                            "decisions": ev.decisions,
+                            "fact_claims": [c.to_dict() for c in ev.fact_claims],
+                            "entities": ev.entities,
+                            "related_paths": ev.related_paths,
+                            "provenance": [p.to_dict() for p in ev.provenance],
+                        },
                     )
-                )
-
-                # Event -> Directory
-                for d in matched_dirs:
-                    dir_proj = proj_id_by_root.get(d.project_root or "")
-                    self.graph_store.upsert_edge(
-                        TemporalGraphEdge(
-                            edge_id=make_edge_id(ev.event_id, EdgeType.INVOLVES_DIR, d.dir_id),
-                            source_id=ev.event_id,
-                            target_id=d.dir_id,
-                            edge_type=EdgeType.INVOLVES_DIR,
-                            scope=RelationScope.LOCAL if dir_proj else RelationScope.GLOBAL,
-                            weight=1.0,
-                            valid_at=ev.occurred_at,
-                            created_at=now,
-                            properties={"path": d.path},
-                        )
+                    self.graph_store.upsert_node(ev_node)
+                    body = " ".join(
+                        [
+                            ev.title,
+                            ev.summary,
+                            " ".join(ev.decisions),
+                            " ".join(ev.entities),
+                            " ".join(ev.related_paths),
+                        ]
                     )
+                    self._index_node(ev_node, body=body)
 
-                # Event -> Project
-                for pid in matched_proj_ids:
-                    self.graph_store.upsert_edge(
-                        TemporalGraphEdge(
-                            edge_id=make_edge_id(ev.event_id, EdgeType.BELONGS_TO, pid),
-                            source_id=ev.event_id,
-                            target_id=pid,
-                            edge_type=EdgeType.BELONGS_TO,
-                            scope=RelationScope.LOCAL if len(matched_proj_ids) == 1 else RelationScope.GLOBAL,
-                            weight=round(0.7 + 0.3 * ev.importance, 3),
-                            valid_at=ev.occurred_at,
-                            created_at=now,
-                        )
+                    # Refresh non-temporal attachment edges for this event
+                    self.graph_store.delete_edges_for_source(
+                        ev.event_id,
+                        {EdgeType.OCCURRED_ON, EdgeType.INVOLVES_DIR, EdgeType.BELONGS_TO, EdgeType.MENTIONS},
                     )
 
-                # Event -> Entity
-                for ent_name in ev.entities:
-                    eid = self._ensure_entity(ent_name)
-                    touched_entities.add(eid)
+                    # Event -> Day (GLOBAL timeline)
                     self.graph_store.upsert_edge(
                         TemporalGraphEdge(
-                            edge_id=make_edge_id(ev.event_id, EdgeType.MENTIONS, eid),
+                            edge_id=make_edge_id(ev.event_id, EdgeType.OCCURRED_ON, day_node_id),
                             source_id=ev.event_id,
-                            target_id=eid,
-                            edge_type=EdgeType.MENTIONS,
-                            scope=ev_scope,
-                            weight=0.75,
+                            target_id=day_node_id,
+                            edge_type=EdgeType.OCCURRED_ON,
+                            scope=RelationScope.GLOBAL,
+                            weight=round(0.6 + 0.4 * ev.importance, 3),
                             valid_at=ev.occurred_at,
                             created_at=now,
                         )
                     )
 
-                # Bi-temporal FactClaim edges (with conflict invalidation)
-                for claim in ev.fact_claims:
-                    subj_id = proj_id_by_name.get(claim.subject.lower()) or self._ensure_entity(claim.subject)
-                    obj_id = proj_id_by_name.get(claim.obj.lower()) or self._ensure_entity(claim.obj)
-                    touched_entities.add(obj_id)
-                    claim_scope = RelationScope.LOCAL if subj_id.startswith("proj:") else RelationScope.GLOBAL
-                    self.temporal.apply_claim(
-                        claim=claim,
-                        source_node_id=subj_id,
-                        target_node_id=obj_id,
-                        event_id=ev.event_id,
-                        scope=claim_scope,
-                    )
+                    # Event -> Directory
+                    for d in matched_dirs:
+                        dir_proj = proj_id_by_root.get(d.project_root or "")
+                        self.graph_store.upsert_edge(
+                            TemporalGraphEdge(
+                                edge_id=make_edge_id(ev.event_id, EdgeType.INVOLVES_DIR, d.dir_id),
+                                source_id=ev.event_id,
+                                target_id=d.dir_id,
+                                edge_type=EdgeType.INVOLVES_DIR,
+                                scope=RelationScope.LOCAL if dir_proj else RelationScope.GLOBAL,
+                                weight=1.0,
+                                valid_at=ev.occurred_at,
+                                created_at=now,
+                                properties={"path": d.path},
+                            )
+                        )
 
-        # Incrementally connect events & projects sharing any touched entity
-        self._link_shared_entities(touched_entities, now)
+                    # Event -> Project
+                    for pid in matched_proj_ids:
+                        self.graph_store.upsert_edge(
+                            TemporalGraphEdge(
+                                edge_id=make_edge_id(ev.event_id, EdgeType.BELONGS_TO, pid),
+                                source_id=ev.event_id,
+                                target_id=pid,
+                                edge_type=EdgeType.BELONGS_TO,
+                                scope=RelationScope.LOCAL if len(matched_proj_ids) == 1 else RelationScope.GLOBAL,
+                                weight=round(0.7 + 0.3 * ev.importance, 3),
+                                valid_at=ev.occurred_at,
+                                created_at=now,
+                            )
+                        )
+
+                    # Event -> Entity
+                    for ent_name in ev.entities:
+                        eid = self._ensure_entity(ent_name)
+                        day_touched_entities.add(eid)
+                        self.graph_store.upsert_edge(
+                            TemporalGraphEdge(
+                                edge_id=make_edge_id(ev.event_id, EdgeType.MENTIONS, eid),
+                                source_id=ev.event_id,
+                                target_id=eid,
+                                edge_type=EdgeType.MENTIONS,
+                                scope=ev_scope,
+                                weight=0.75,
+                                valid_at=ev.occurred_at,
+                                created_at=now,
+                            )
+                        )
+
+                    # Bi-temporal FactClaim edges (with conflict invalidation)
+                    for claim in ev.fact_claims:
+                        subj_id = proj_id_by_name.get(claim.subject.lower()) or self._ensure_entity(claim.subject)
+                        obj_id = proj_id_by_name.get(claim.obj.lower()) or self._ensure_entity(claim.obj)
+                        day_touched_entities.add(obj_id)
+                        claim_scope = RelationScope.LOCAL if subj_id.startswith("proj:") else RelationScope.GLOBAL
+                        self.temporal.apply_claim(
+                            claim=claim,
+                            source_node_id=subj_id,
+                            target_node_id=obj_id,
+                            event_id=ev.event_id,
+                            scope=claim_scope,
+                        )
+
+                # Link shared entities atomically within the same day transaction
+                self._link_shared_entities(day_touched_entities, now)
+
+            committed_days.append(day_summary.day)
+            # Safe atomic boundary right after committing this day
+            token.raise_if_cancelled(
+                "s_graph_delta",
+                policy="atomic_shield_boundary",
+                partial_result={"days_committed": list(committed_days)},
+            )
+
         return self.graph_store.get_stats()
 
     def _ensure_entity(self, name: str) -> str:

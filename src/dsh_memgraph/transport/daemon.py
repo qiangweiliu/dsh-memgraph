@@ -11,6 +11,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from dsh_memgraph.app.plugin import DshMemGraphPlugin
+from dsh_memgraph.domain.cancellation import CancellationToken
+from dsh_memgraph.domain.exceptions import OperationCancelledError
 from dsh_memgraph.transport.flow_ui import render_flow_ui_html
 
 
@@ -61,7 +63,45 @@ class LocalHTTPDaemon:
             def _send_cors_headers(self) -> None:
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Content-Type, X-DSH-Session-Id, Mcp-Session-Id, X-Request-Id",
+                )
+
+            def _extract_request_id(
+                self,
+                qs: dict[str, list[str]],
+                body: dict[str, Any] | None = None,
+            ) -> str | None:
+                candidates: list[Any] = []
+                if body is not None:
+                    candidates.append(body.get("request_id"))
+                candidates.append(qs.get("request_id", [None])[0])
+                candidates.append(self.headers.get("X-Request-Id"))
+                for raw in candidates:
+                    if raw is not None:
+                        val = str(raw).strip()
+                        if val:
+                            return val
+                return None
+
+            def _extract_session_id(
+                self,
+                qs: dict[str, list[str]],
+                body: dict[str, Any] | None = None,
+            ) -> str | None:
+                candidates: list[Any] = []
+                if body is not None:
+                    candidates.append(body.get("session_id"))
+                candidates.append(qs.get("session_id", [None])[0])
+                candidates.append(self.headers.get("X-DSH-Session-Id"))
+                candidates.append(self.headers.get("Mcp-Session-Id"))
+                for raw in candidates:
+                    if raw is not None:
+                        val = str(raw).strip()
+                        if val:
+                            return val
+                return None
 
             def _send_json(self, status: int, payload: Any) -> None:
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -96,13 +136,14 @@ class LocalHTTPDaemon:
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
                 qs = parse_qs(parsed.query)
+                session_id = self._extract_session_id(qs)
                 try:
                     if parsed.path in {"/", "/ui"}:
                         self._send_html(HTTPStatus.OK, render_flow_ui_html())
                     elif parsed.path == "/health":
                         self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.2.0"})
                     elif parsed.path == "/status":
-                        self._send_json(HTTPStatus.OK, plugin.get_execution_status())
+                        self._send_json(HTTPStatus.OK, plugin.get_execution_status(session_id=session_id))
                     elif parsed.path == "/traces":
                         run_id = qs.get("run_id", [None])[0]
                         if run_id:
@@ -110,9 +151,15 @@ class LocalHTTPDaemon:
                             self._send_json(HTTPStatus.OK, run if run else {"found": False, "run_id": run_id})
                         else:
                             limit = int(qs.get("limit", ["30"])[0])
-                            self._send_json(HTTPStatus.OK, {"runs": plugin.list_execution_runs(limit=limit)})
+                            self._send_json(
+                                HTTPStatus.OK,
+                                {
+                                    "session_id": session_id,
+                                    "runs": plugin.list_execution_runs(limit=limit, session_id=session_id),
+                                },
+                            )
                     elif parsed.path == "/events":
-                        self._stream_sse()
+                        self._stream_sse(session_id=session_id)
                     elif parsed.path == "/stats":
                         self._send_json(HTTPStatus.OK, plugin.get_stats())
                     elif parsed.path == "/days":
@@ -134,9 +181,9 @@ class LocalHTTPDaemon:
                 except Exception as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
-            def _stream_sse(self) -> None:
+            def _stream_sse(self, session_id: str | None = None) -> None:
                 hub = plugin.container.trace_hub
-                sub_q = hub.subscribe()
+                sub_q = hub.subscribe(session_id=session_id)
                 self.send_response(HTTPStatus.OK)
                 self._send_cors_headers()
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -144,7 +191,12 @@ class LocalHTTPDaemon:
                 self.send_header("Connection", "keep-alive")
                 self.end_headers()
                 try:
-                    initial = {"event": "snapshot", "runs": hub.list_runs(limit=25), "status": hub.get_status()}
+                    initial = {
+                        "event": "snapshot",
+                        "session_id": session_id,
+                        "runs": hub.list_runs(limit=25, session_id=session_id),
+                        "status": hub.get_status(session_id=session_id),
+                    }
                     self.wfile.write(f"data: {json.dumps(initial, ensure_ascii=False)}\n\n".encode("utf-8"))
                     self.wfile.flush()
                     while not stop_event.is_set():
@@ -162,22 +214,54 @@ class LocalHTTPDaemon:
 
             def do_POST(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
+                qs = parse_qs(parsed.query)
                 try:
                     body = self._read_json()
+                    session_id = self._extract_session_id(qs, body)
+                    request_id = self._extract_request_id(qs, body)
                     step_delay_ms = int(body.get("step_delay_ms", 0))
+
+                    if parsed.path == "/cancel":
+                        cancelled = plugin.cancel_execution(
+                            run_id=body.get("run_id") or qs.get("run_id", [None])[0],
+                            request_id=body.get("request_id") or qs.get("request_id", [None])[0] or self.headers.get("X-Request-Id"),
+                            session_id=body.get("session_id") or qs.get("session_id", [None])[0],
+                            reason=str(body.get("reason") or "http_cancel"),
+                        )
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {"cancelled_run_ids": cancelled, "count": len(cancelled)},
+                        )
+                        return
+
+                    token = CancellationToken()
                     if parsed.path == "/sync":
                         self._send_json(
                             HTTPStatus.OK,
-                            plugin.sync(force=bool(body.get("force", False)), step_delay_ms=step_delay_ms),
+                            plugin.sync(
+                                force=bool(body.get("force", False)),
+                                session_id=session_id,
+                                request_id=request_id,
+                                cancel_token=token,
+                                step_delay_ms=step_delay_ms,
+                            ),
                         )
                     elif parsed.path == "/consolidate":
                         self._send_json(
                             HTTPStatus.OK,
-                            plugin.consolidate(step_delay_ms=step_delay_ms).to_dict(),
+                            plugin.consolidate(
+                                session_id=session_id,
+                                request_id=request_id,
+                                cancel_token=token,
+                                step_delay_ms=step_delay_ms,
+                            ).to_dict(),
                         )
                     elif parsed.path == "/query":
                         res = plugin.query(
                             query=str(body["query"]),
+                            session_id=session_id,
+                            request_id=request_id,
+                            cancel_token=token,
                             cwd=body.get("cwd"),
                             active_project=body.get("active_project"),
                             as_of=body.get("as_of"),
@@ -190,6 +274,17 @@ class LocalHTTPDaemon:
                         self._send_json(HTTPStatus.OK, res.to_dict())
                     else:
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {parsed.path}"})
+                except OperationCancelledError as exc:
+                    self._send_json(
+                        499,
+                        {
+                            "cancelled": True,
+                            "stage": exc.stage,
+                            "policy": exc.policy,
+                            "reason": exc.reason,
+                            "partial_result": exc.partial_result,
+                        },
+                    )
                 except KeyError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Missing required field: {exc}"})
                 except Exception as exc:
@@ -209,6 +304,7 @@ class LocalHTTPDaemon:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self.plugin.cancel_all(reason="daemon_shutdown")
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()

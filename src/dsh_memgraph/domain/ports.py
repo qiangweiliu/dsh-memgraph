@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from dsh_memgraph.domain.events import DirectoryDeltaItem, PipelineKind, StageState
 from dsh_memgraph.domain.models import (
@@ -114,6 +115,11 @@ class DirectoryStorePort(ABC):
 
 class GraphStorePort(ABC):
     """Persistence port for the bi-temporal Relation Graph (SQLite / Kuzu / Neo4j)."""
+
+    @contextmanager
+    def atomic(self) -> Iterator[None]:
+        """Optional atomic write-transaction scope (overridden by transactional adapters)."""
+        yield
 
     @abstractmethod
     def upsert_node(self, node: GraphNode) -> None:
@@ -336,6 +342,7 @@ class ExecutionObserverPort(ABC):
         title: str,
         stage_defs: list[tuple[str, str, str]],
         step_delay_ms: int = 0,
+        session_id: str | None = None,
     ) -> str:
         """Start a tracked run with ordered (stage_id, layer, label) definitions and return run_id."""
 
@@ -373,6 +380,7 @@ class NullExecutionObserver(ExecutionObserverPort):
         title: str,
         stage_defs: list[tuple[str, str, str]],
         step_delay_ms: int = 0,
+        session_id: str | None = None,
     ) -> str:
         return ""
 

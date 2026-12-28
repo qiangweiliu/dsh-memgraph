@@ -3,7 +3,7 @@
 # 2. 在 DSH profile 中挂载 MCP 工具 + 侧边栏执行流程 UI 插件
 
 - insert:
-  # MCP 客户端桥接（Pull 主动查询 + 原文溯源）
+  # MCP 客户端桥接（推荐 --daemon-url 代理模式：多会话共享同一个 LocalHTTPDaemon，零多进程锁竞争）
   - id: dsh-memgraph-mcp
     name: '@deepseek-ai/dsh-mcp-client'
     config:
@@ -12,9 +12,9 @@
           transport: stdio
           command: dsh-memgraph
           args:
-            - --config
-            - dsh-memgraph.config.json
             - mcp
+            - --daemon-url
+            - 'http://127.0.0.1:18765'
 
   # 左侧边栏按钮 + 实时执行流程 UI（点击弹窗，支持一键停靠右侧栏）
   - id: dsh-memgraph-sidebar-ui

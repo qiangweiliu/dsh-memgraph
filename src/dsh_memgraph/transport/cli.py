@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -41,8 +42,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_sync = sub.add_parser("sync", help="Run incremental L1 sync and L2A delta graph update.")
     p_sync.add_argument("--force", action="store_true")
+    p_sync.add_argument("--session-id", default=None)
 
-    sub.add_parser("consolidate", help="Run L2C offline consolidation (entity merge, communities, decay).")
+    p_cons = sub.add_parser("consolidate", help="Run L2C offline consolidation (entity merge, communities, decay).")
+    p_cons.add_argument("--session-id", default=None)
 
     p_watch = sub.add_parser("watch", help="Run real-time directory watcher + periodic memory sync.")
     p_watch.add_argument("--sync-interval", type=float, default=15.0)
@@ -54,6 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_query = sub.add_parser("query", help="Query via L4 Arbitration & RRF Multi-Arm Retrieval.")
     p_query.add_argument("query")
+    p_query.add_argument("--session-id", default=None)
     p_query.add_argument("--cwd", default=None)
     p_query.add_argument("--project", default=None)
     p_query.add_argument("--as-of", default=None)
@@ -78,7 +82,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--include-invalidated", action="store_true")
     p_export.add_argument("--max-nodes", type=int, default=40)
 
-    sub.add_parser("mcp", help="Run zero-dependency stdio MCP server.")
+    p_mcp = sub.add_parser("mcp", help="Run zero-dependency stdio MCP server (embedded or --daemon-url proxy).")
+    p_mcp.add_argument(
+        "--daemon-url",
+        default=None,
+        help="Forward MCP tool calls to a shared LocalHTTPDaemon (e.g. http://127.0.0.1:18765) for multi-session safety.",
+    )
+    p_mcp.add_argument(
+        "--session-id",
+        default=None,
+        help="Default DSH session_id attached to MCP calls (falls back to DSH_SESSION_ID env var).",
+    )
     return parser
 
 
@@ -97,14 +111,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Created config at {saved.resolve()}")
         return 0
 
+    if args.command == "mcp":
+        daemon_url = args.daemon_url or os.environ.get("DSH_MEMGRAPH_DAEMON_URL")
+        session_id = args.session_id or os.environ.get("DSH_SESSION_ID")
+        if daemon_url:
+            StdioMCPServer(daemon_url=daemon_url, default_session_id=session_id).serve_forever()
+            return 0
+
     cfg = _load_config(args.config)
     with DshMemGraphPlugin(cfg) as plugin:
         if args.command == "sync":
-            print(json.dumps(plugin.sync(force=args.force), ensure_ascii=False, indent=2))
+            print(json.dumps(plugin.sync(force=args.force, session_id=args.session_id), ensure_ascii=False, indent=2))
             return 0
 
         if args.command == "consolidate":
-            print(json.dumps(plugin.consolidate().to_dict(), ensure_ascii=False, indent=2))
+            print(json.dumps(plugin.consolidate(session_id=args.session_id).to_dict(), ensure_ascii=False, indent=2))
             return 0
 
         if args.command == "watch":
@@ -135,6 +156,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "query":
             res = plugin.query(
                 query=args.query,
+                session_id=args.session_id,
                 cwd=args.cwd,
                 active_project=args.project,
                 as_of=args.as_of,
@@ -196,7 +218,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "mcp":
-            StdioMCPServer(plugin).serve_forever()
+            session_id = args.session_id or os.environ.get("DSH_SESSION_ID")
+            StdioMCPServer(plugin, default_session_id=session_id).serve_forever()
             return 0
 
     return 0

@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any
 
+from dsh_memgraph.domain.cancellation import CancellationToken
+
 from dsh_memgraph.domain.exceptions import ProvenanceError
 
 
@@ -401,6 +403,7 @@ class QueryContext:
     """Raw runtime request passed from dsh into L4 Arbitration & Retrieval."""
 
     query: str
+    session_id: str | None = None
     cwd: str | None = None
     active_project: str | None = None
     active_day: str | None = None
@@ -410,6 +413,7 @@ class QueryContext:
     hydrate_context_lines: int = 3
     top_k: int = 8
     force_strategy: QueryStrategy | None = None
+    cancel_token: CancellationToken | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass

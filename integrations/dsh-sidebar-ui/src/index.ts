@@ -14,10 +14,14 @@ export interface MemGraphSidebarConfig {
   defaultMode?: "modal" | "dock";
   /** Target UI slot name in DSH ui-sidebar */
   sidebarSlot?: string;
+  /** Optional explicit DSH session ID for per-window trace & SSE isolation */
+  sessionId?: string;
 }
 
 export interface DshClientContext {
   on?(event: "dispose" | string, listener: () => void): () => void;
+  session?: { id?: string };
+  sessions?: { currentId?: string };
   uiSlots?: {
     register?(slot: string, entry: Record<string, unknown>): (() => void) | void;
   };
@@ -63,41 +67,41 @@ function ensureModalStyles(): void {
   style.textContent = `
     .dsh-mg-backdrop {
       position: fixed; inset: 0; z-index: 9999;
-      background: rgba(5, 9, 20, 0.72); backdrop-filter: blur(4px);
+      background: rgba(8, 8, 10, 0.76); backdrop-filter: blur(6px);
       display: flex; align-items: center; justify-content: center;
       padding: 20px;
     }
     .dsh-mg-modal {
-      width: min(1240px, 94vw); height: min(780px, 90vh);
-      background: #0b1020; border: 1px solid #2a3c66; border-radius: 14px;
-      box-shadow: 0 24px 70px rgba(0, 0, 0, 0.65);
+      width: min(1260px, 94vw); height: min(790px, 90vh);
+      background: #131316; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 14px;
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.72);
       display: flex; flex-direction: column; overflow: hidden;
     }
     .dsh-mg-modal-bar {
       display: flex; align-items: center; justify-content: space-between;
-      padding: 8px 14px; background: #121a2e; border-bottom: 1px solid #253457;
-      color: #e6edf7; font-size: 13px; font-weight: 600;
+      padding: 9px 15px; background: #18181c; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      color: rgba(255, 255, 255, 0.9); font-size: 13px; font-weight: 600;
     }
     .dsh-mg-modal-actions { display: flex; gap: 8px; }
     .dsh-mg-modal-btn {
-      background: #1a2645; color: #e6edf7; border: 1px solid #304574;
-      border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 12px;
+      background: #202026; color: rgba(255, 255, 255, 0.85); border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 8px; padding: 4px 11px; cursor: pointer; font-size: 12px; transition: all 0.2s;
     }
-    .dsh-mg-modal-btn:hover { border-color: #38bdf8; }
-    .dsh-mg-iframe { width: 100%; height: 100%; border: none; flex: 1; background: #0b1020; }
+    .dsh-mg-modal-btn:hover { border-color: rgba(182, 125, 255, 0.55); color: #b67dff; background: rgba(182, 125, 255, 0.14); }
+    .dsh-mg-iframe { width: 100%; height: 100%; border: none; flex: 1; background: #131316; }
     .dsh-mg-sidebar-btn {
       position: relative; display: inline-flex; align-items: center; gap: 8px;
-      width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid transparent;
-      background: transparent; color: inherit; cursor: pointer; font-size: 13px;
+      width: 100%; padding: 8px 10px; border-radius: 9px; border: 1px solid transparent;
+      background: transparent; color: inherit; cursor: pointer; font-size: 13px; transition: all 0.2s;
     }
-    .dsh-mg-sidebar-btn:hover { background: rgba(99, 102, 241, 0.14); border-color: rgba(99, 102, 241, 0.35); }
+    .dsh-mg-sidebar-btn:hover { background: rgba(182, 125, 255, 0.12); border-color: rgba(182, 125, 255, 0.35); }
     .dsh-mg-badge {
       width: 8px; height: 8px; border-radius: 50%; margin-left: auto;
-      background: #64748b; transition: background 0.2s;
+      background: #71717a; transition: background 0.2s, box-shadow 0.2s;
     }
-    .dsh-mg-badge.running { background: #38bdf8; box-shadow: 0 0 8px #38bdf8; }
-    .dsh-mg-badge.done { background: #22c55e; }
-    .dsh-mg-badge.error { background: #f43f5e; }
+    .dsh-mg-badge.running { background: #5b9bff; box-shadow: 0 0 10px rgba(91, 155, 255, 0.85); }
+    .dsh-mg-badge.done { background: #42d9a8; box-shadow: 0 0 8px rgba(66, 217, 168, 0.65); }
+    .dsh-mg-badge.error { background: #f45b69; box-shadow: 0 0 8px rgba(244, 91, 105, 0.75); }
   `;
   document.head.appendChild(style);
 }
@@ -107,6 +111,20 @@ export function apply(ctx: DshClientContext, rawConfig: MemGraphSidebarConfig = 
   const label = rawConfig.label || "记忆图谱流程";
   const defaultMode = rawConfig.defaultMode || "modal";
   const sidebarSlot = rawConfig.sidebarSlot || "sidebar.panellist.actions";
+  const resolveSessionId = (): string =>
+    (rawConfig.sessionId || ctx.session?.id || ctx.sessions?.currentId || "").trim();
+  const buildUiUrl = (mode: "modal" | "dock"): string => {
+    const sid = resolveSessionId();
+    return sid
+      ? `${daemonUrl}/ui?embedded=${mode}&session_id=${encodeURIComponent(sid)}`
+      : `${daemonUrl}/ui?embedded=${mode}`;
+  };
+  const buildEventsUrl = (): string => {
+    const sid = resolveSessionId();
+    return sid
+      ? `${daemonUrl}/events?session_id=${encodeURIComponent(sid)}`
+      : `${daemonUrl}/events`;
+  };
 
   let modalBackdrop: HTMLDivElement | null = null;
   let badgeEl: HTMLSpanElement | null = null;
@@ -148,7 +166,7 @@ export function apply(ctx: DshClientContext, rawConfig: MemGraphSidebarConfig = 
     if (ctx.sidebarRight?.openTab) {
       ctx.sidebarRight.openTab("browser", {
         title: label,
-        params: { url: `${daemonUrl}/ui?embedded=dock`, title: label },
+        params: { url: buildUiUrl("dock"), title: label },
       });
       return true;
     }
@@ -196,7 +214,7 @@ export function apply(ctx: DshClientContext, rawConfig: MemGraphSidebarConfig = 
 
     const iframe = document.createElement("iframe");
     iframe.className = "dsh-mg-iframe";
-    iframe.src = `${daemonUrl}/ui?embedded=modal`;
+    iframe.src = buildUiUrl("modal");
     iframe.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms");
 
     modal.appendChild(bar);
@@ -232,7 +250,7 @@ export function apply(ctx: DshClientContext, rawConfig: MemGraphSidebarConfig = 
 
   // Subscribe to Daemon SSE to drive the live left-sidebar badge
   if (typeof EventSource !== "undefined") {
-    eventSource = new EventSource(`${daemonUrl}/events`);
+    eventSource = new EventSource(buildEventsUrl());
     eventSource.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
@@ -295,7 +313,7 @@ export function apply(ctx: DshClientContext, rawConfig: MemGraphSidebarConfig = 
     render: () => {
       const iframe = document.createElement("iframe");
       iframe.className = "dsh-mg-iframe";
-      iframe.src = `${daemonUrl}/ui?embedded=dock`;
+      iframe.src = buildUiUrl("dock");
       return iframe;
     },
   });

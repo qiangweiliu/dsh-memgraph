@@ -55,8 +55,8 @@ class SQLiteSearchIndexAdapter(SearchIndexPort):
     ) -> None:
         now = utc_now_iso()
         tokens_text = " ".join(segment_for_fts(f"{title} {body}"))
-        with self._b.lock, self._b.conn:
-            self._b.conn.execute(
+        with self._b.write_transaction() as conn:
+            conn.execute(
                 """
                 INSERT INTO search_docs (node_id, node_type, scope, project_id, day, title, body, tokens_text, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -94,10 +94,10 @@ class SQLiteSearchIndexAdapter(SearchIndexPort):
                     )
 
     def delete_document(self, node_id: str) -> None:
-        with self._b.lock, self._b.conn:
-            self._b.conn.execute("DELETE FROM search_docs WHERE node_id = ?", (node_id,))
+        with self._b.write_transaction() as conn:
+            conn.execute("DELETE FROM search_docs WHERE node_id = ?", (node_id,))
             if self._b.fts5_enabled:
-                self._b.conn.execute("DELETE FROM search_fts WHERE node_id = ?", (node_id,))
+                conn.execute("DELETE FROM search_fts WHERE node_id = ?", (node_id,))
 
     def search_lexical(
         self,

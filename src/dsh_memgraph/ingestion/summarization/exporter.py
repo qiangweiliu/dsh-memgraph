@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 
 from dsh_memgraph.domain.models import DaySummary
@@ -48,5 +50,19 @@ def export_day_markdown(export_dir: Path, summary: DaySummary) -> Path:
             lines.append(f"  - {loc}")
         lines.append("")
 
-    target.write_text("\n".join(lines), encoding="utf-8")
+    content = "\n".join(lines)
+    # Atomic write via same-directory temp file + os.replace to prevent concurrent write corruption
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{summary.day}.", suffix=".tmp", dir=str(export_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
+            tmp_f.write(content)
+            tmp_f.flush()
+            os.fsync(tmp_f.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return target

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from dsh_memgraph.domain.cancellation import NEVER_CANCELLED, CancellationToken
 from dsh_memgraph.domain.config import ArbitrationConfig
 from dsh_memgraph.domain.events import PipelineKind, StageState
 from dsh_memgraph.domain.models import (
@@ -61,7 +62,9 @@ class RetrievalService:
 
     def query(self, ctx: QueryContext) -> QueryResult:
         run_id = self.observer.active_run_id(PipelineKind.QUERY)
+        token = ctx.cancel_token or NEVER_CANCELLED
 
+        token.raise_if_cancelled("q_grounding", policy="immediate_abort")
         self.observer.update_stage(run_id, "q_grounding", StageState.RUNNING, summary=f"解析 cwd={ctx.cwd or '无'}")
         resolved = self.grounder.ground(ctx)
         self.observer.update_stage(
@@ -77,6 +80,7 @@ class RetrievalService:
             },
         )
 
+        token.raise_if_cancelled("q_arbiter", policy="immediate_abort")
         self.observer.update_stage(run_id, "q_arbiter", StageState.RUNNING, summary="正在判定 LOCAL / GLOBAL / HYBRID")
         plan = self.arbiter.plan(ctx, resolved)
         decision = plan.decision
@@ -105,6 +109,7 @@ class RetrievalService:
                 top_k=plan.top_k,
                 arms_tracker=decision.arms_used,
                 run_id=run_id,
+                token=token,
             )
             self.observer.update_stage(run_id, "q_escalate", StageState.SKIPPED, summary="直走 LOCAL，无需升级门控")
         elif decision.strategy == QueryStrategy.GLOBAL:
@@ -116,6 +121,7 @@ class RetrievalService:
                 top_k=plan.top_k,
                 arms_tracker=decision.arms_used,
                 run_id=run_id,
+                token=token,
             )
             self.observer.update_stage(run_id, "q_escalate", StageState.SKIPPED, summary="直走 GLOBAL，无需升级门控")
         else:
@@ -129,7 +135,9 @@ class RetrievalService:
                 top_k=plan.top_k,
                 arms_tracker=decision.arms_used,
                 run_id=run_id,
+                token=token,
             )
+            token.raise_if_cancelled("q_escalate", policy="immediate_abort")
             self.observer.update_stage(run_id, "q_escalate", StageState.RUNNING, summary="评估局部召回充分性")
             if self.fusion.should_escalate(local_hits):
                 decision.escalated_to_global = True
@@ -152,6 +160,7 @@ class RetrievalService:
                     top_k=plan.top_k,
                     arms_tracker=decision.arms_used,
                     run_id=run_id,
+                    token=token,
                 )
                 hits = self.fusion.merge_hits(local_hits, global_hits, plan.top_k)
             else:
@@ -165,8 +174,9 @@ class RetrievalService:
                 )
 
         if plan.hydrate:
+            token.raise_if_cancelled("q_hydrate", policy="immediate_abort")
             self.observer.update_stage(run_id, "q_hydrate", StageState.RUNNING, summary="按指针回查 dsh 原始记忆")
-            self._hydrate_hits(hits, context_lines=plan.hydrate_context_lines)
+            self._hydrate_hits(hits, context_lines=plan.hydrate_context_lines, token=token)
             hydrated_cnt = sum(len(h.hydrated_snippets) for h in hits)
             self.observer.update_stage(
                 run_id,
@@ -178,6 +188,7 @@ class RetrievalService:
         else:
             self.observer.update_stage(run_id, "q_hydrate", StageState.SKIPPED, summary="未开启 hydrate，返回轻量摘要+溯源指针")
 
+        token.raise_if_cancelled("q_output", policy="immediate_abort")
         return QueryResult(query=ctx.query, decision=decision, hits=hits)
 
     def fetch_event_detail(self, event_id: str, context_lines: int = 3) -> dict[str, Any]:
@@ -208,7 +219,9 @@ class RetrievalService:
         top_k: int,
         arms_tracker: list[str],
         run_id: str | None = None,
+        token: CancellationToken = NEVER_CANCELLED,
     ) -> list[RetrievalHit]:
+        token.raise_if_cancelled("q_arm_ppr", policy="immediate_abort")
         self.observer.update_stage(run_id, "q_arm_ppr", StageState.RUNNING, summary="局部子图 PPR 遍历")
         ppr_hits = self.ppr_arm.recall_local(
             query=query,
@@ -223,6 +236,7 @@ class RetrievalService:
             run_id, "q_arm_ppr", StageState.DONE, summary=f"[LOCAL] 命中 {len(ppr_hits)} 个节点", metrics={"local_ppr_hits": len(ppr_hits)}
         )
 
+        token.raise_if_cancelled("q_arm_fts", policy="immediate_abort")
         self.observer.update_stage(run_id, "q_arm_fts", StageState.RUNNING, summary="项目内 FTS5 BM25 检索")
         fts_hits = self.fts_arm.recall(
             query=query,
@@ -236,6 +250,7 @@ class RetrievalService:
 
         arm_results = {"graph_ppr_local": ppr_hits, "fts5_local": fts_hits}
         if self.vec_arm.is_ready():
+            token.raise_if_cancelled("q_arm_vec", policy="immediate_abort")
             self.observer.update_stage(run_id, "q_arm_vec", StageState.RUNNING, summary="项目内向量相似度检索")
             vec_hits = self.vec_arm.recall(
                 query=query,
@@ -254,6 +269,7 @@ class RetrievalService:
             if name not in arms_tracker:
                 arms_tracker.append(name)
 
+        token.raise_if_cancelled("q_fusion", policy="immediate_abort")
         self.observer.update_stage(run_id, "q_fusion", StageState.RUNNING, summary="局部多路 RRF 融合重排")
         fused = self.fusion.fuse(
             arm_results=arm_results,
@@ -282,7 +298,9 @@ class RetrievalService:
         top_k: int,
         arms_tracker: list[str],
         run_id: str | None = None,
+        token: CancellationToken = NEVER_CANCELLED,
     ) -> list[RetrievalHit]:
+        token.raise_if_cancelled("q_arm_ppr", policy="immediate_abort")
         self.observer.update_stage(run_id, "q_arm_ppr", StageState.RUNNING, summary="全局图谱多跳 PPR 扩散")
         ppr_hits = self.ppr_arm.recall_global(
             query=query,
@@ -295,6 +313,7 @@ class RetrievalService:
             run_id, "q_arm_ppr", StageState.DONE, summary=f"[GLOBAL] 命中 {len(ppr_hits)} 个节点", metrics={"global_ppr_hits": len(ppr_hits)}
         )
 
+        token.raise_if_cancelled("q_arm_fts", policy="immediate_abort")
         self.observer.update_stage(run_id, "q_arm_fts", StageState.RUNNING, summary="全局 FTS5 BM25 检索")
         fts_hits = self.fts_arm.recall(
             query=query,
@@ -308,6 +327,7 @@ class RetrievalService:
 
         arm_results = {"graph_ppr_global": ppr_hits, "fts5_global": fts_hits}
         if self.vec_arm.is_ready():
+            token.raise_if_cancelled("q_arm_vec", policy="immediate_abort")
             self.observer.update_stage(run_id, "q_arm_vec", StageState.RUNNING, summary="全局向量语义检索")
             vec_hits = self.vec_arm.recall(
                 query=query,
@@ -326,6 +346,7 @@ class RetrievalService:
             if name not in arms_tracker:
                 arms_tracker.append(name)
 
+        token.raise_if_cancelled("q_fusion", policy="immediate_abort")
         self.observer.update_stage(run_id, "q_fusion", StageState.RUNNING, summary="全局多路 RRF 融合重排")
         fused = self.fusion.fuse(
             arm_results=arm_results,
@@ -345,8 +366,14 @@ class RetrievalService:
         )
         return fused
 
-    def _hydrate_hits(self, hits: list[RetrievalHit], context_lines: int) -> None:
+    def _hydrate_hits(
+        self,
+        hits: list[RetrievalHit],
+        context_lines: int,
+        token: CancellationToken = NEVER_CANCELLED,
+    ) -> None:
         for hit in hits:
+            token.raise_if_cancelled("q_hydrate", policy="immediate_abort")
             if not hit.provenance:
                 continue
             hit.hydrated_snippets = [

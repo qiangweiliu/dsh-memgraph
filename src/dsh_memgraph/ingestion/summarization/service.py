@@ -8,6 +8,7 @@ from datetime import date
 from pathlib import Path
 from typing import Callable
 
+from dsh_memgraph.domain.cancellation import NEVER_CANCELLED, CancellationToken
 from dsh_memgraph.domain.config import SummarizationConfig
 from dsh_memgraph.domain.events import SummarizationDelta
 from dsh_memgraph.domain.models import DayStatus, DaySummary, RawMemoryRecord, WatermarkRecord
@@ -55,13 +56,28 @@ class SummarizationService:
         else:
             self.extractor = HeuristicExtractor(config)
 
-    def sync(self, force: bool = False) -> SummarizationDelta:
-        """Incrementally ingest changed raw memory files, summarize affected days, and emit Delta."""
+    def sync(
+        self,
+        force: bool = False,
+        *,
+        cancel_token: CancellationToken | None = None,
+    ) -> SummarizationDelta:
+        """Incrementally ingest changed raw memory files, apply graph delta, then commit watermarks.
+
+        Interruption Safety (Commit-After-Apply):
+        - Cooperative cancellation before/between source reads and day extractions aborts immediately
+          without advancing ingestion watermarks (saving LLM calls and guaranteeing automatic recovery).
+        - Watermarks are committed ONLY AFTER `on_delta` (L2A graph + L3 FTS5 index) succeeds, so an
+          interruption or crash at any stage never leaves watermarks ahead of the knowledge graph.
+        """
+        token = cancel_token or NEVER_CANCELLED
+        token.raise_if_cancelled("s_sum_sync", policy="watermark_preserved")
         sources = self.raw_memory.list_sources()
         changed_sources: list[Path] = []
         file_stats: dict[Path, tuple[float, int, str]] = {}
 
         for src in sources:
+            token.raise_if_cancelled("s_sum_sync", policy="watermark_preserved")
             stat = src.stat()
             digest = self._file_sha1(src)
             file_stats[src] = (stat.st_mtime, stat.st_size, digest)
@@ -84,6 +100,7 @@ class SummarizationService:
         affected_days: set[str] = set()
         records_by_source: dict[Path, list[RawMemoryRecord]] = {}
         for src in changed_sources:
+            token.raise_if_cancelled("s_sum_sync", policy="watermark_preserved")
             recs = self.raw_memory.read_records(src)
             records_by_source[src] = recs
             for r in recs:
@@ -91,6 +108,7 @@ class SummarizationService:
 
         records_by_day: dict[str, list[RawMemoryRecord]] = defaultdict(list)
         for src in sources:
+            token.raise_if_cancelled("s_sum_sync", policy="watermark_preserved")
             recs = records_by_source.get(src)
             if recs is None:
                 recs = self.raw_memory.read_records(src)
@@ -102,6 +120,11 @@ class SummarizationService:
         updated_days: list[DaySummary] = []
 
         for day in sorted(affected_days):
+            token.raise_if_cancelled(
+                "s_sum_sync",
+                policy="watermark_preserved",
+                partial_result={"days_extracted": [d.day for d in updated_days]},
+            )
             day_records = sorted(
                 records_by_day[day],
                 key=lambda r: (r.timestamp, r.source_path, r.start_line or 0),
@@ -110,32 +133,43 @@ class SummarizationService:
             for ev in summary.events:
                 ensure_provenance(ev)
             summary.status = DayStatus.FINALIZED if day < today_str else DayStatus.ACTIVE
-            self.summary_store.save_day_summary(summary)
-            if self.config.export_daily_markdown and self.daily_export_dir is not None:
-                export_day_markdown(self.daily_export_dir, summary)
+            with token.shield():
+                self.summary_store.save_day_summary(summary)
+                if self.config.export_daily_markdown and self.daily_export_dir is not None:
+                    export_day_markdown(self.daily_export_dir, summary)
             updated_days.append(summary)
 
-        for src in changed_sources:
-            mtime, size, digest = file_stats[src]
-            recs = records_by_source.get(src, [])
-            last_line = max((r.end_line or 0 for r in recs), default=0)
-            self.summary_store.upsert_watermark(
-                WatermarkRecord(
-                    source_path=str(src),
-                    file_mtime=mtime,
-                    file_size=size,
-                    last_line=last_line,
-                    content_hash=digest,
-                )
-            )
+        token.raise_if_cancelled(
+            "s_sum_sync",
+            policy="watermark_preserved",
+            partial_result={"days_extracted": [d.day for d in updated_days]},
+        )
 
         delta = SummarizationDelta(
             updated_days=updated_days,
             sources_scanned=len(sources),
             sources_changed=len(changed_sources),
+            cancel_token=cancel_token,
         )
+        # Apply downstream L2A graph + L3 FTS5 updates BEFORE advancing watermarks
         if self._on_delta is not None and delta.updated_days:
             self._on_delta(delta)
+
+        # Only commit watermarks after graph & index delta succeeded cleanly
+        with token.shield():
+            for src in changed_sources:
+                mtime, size, digest = file_stats[src]
+                recs = records_by_source.get(src, [])
+                last_line = max((r.end_line or 0 for r in recs), default=0)
+                self.summary_store.upsert_watermark(
+                    WatermarkRecord(
+                        source_path=str(src),
+                        file_mtime=mtime,
+                        file_size=size,
+                        last_line=last_line,
+                        content_hash=digest,
+                    )
+                )
         return delta
 
     @staticmethod

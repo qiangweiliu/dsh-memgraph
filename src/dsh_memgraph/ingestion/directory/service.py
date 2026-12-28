@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
+from dsh_memgraph.domain.cancellation import NEVER_CANCELLED, CancellationToken
 from dsh_memgraph.domain.config import DirectoryConfig
 from dsh_memgraph.domain.events import (
     DirectoryChangeKind,
@@ -54,25 +55,29 @@ class DirectoryService:
             on_flush=self.apply_coalesced_items,
         )
 
-    def scan_all(self) -> dict[str, Any]:
+    def scan_all(self, cancel_token: CancellationToken | None = None) -> dict[str, Any]:
         """Full reconciliation scan across all configured watch_roots."""
+        token = cancel_token or NEVER_CANCELLED
         all_upserted: list[DirectoryNode] = []
         all_removed_ids: list[str] = []
         projects_detected = 0
 
         for raw_root in self.config.watch_roots:
+            token.raise_if_cancelled("s_dir_scan", policy="watermark_preserved")
             root = Path(raw_root).expanduser().resolve()
             if not root.exists() or not root.is_dir():
                 continue
-            upserted, removed, proj_cnt = self._scan_root(root)
+            upserted, removed, proj_cnt = self._scan_root(root, cancel_token=token)
             all_upserted.extend(upserted)
             all_removed_ids.extend(r.dir_id for r in removed)
             projects_detected += proj_cnt
 
+        token.raise_if_cancelled("s_dir_scan", policy="watermark_preserved")
         delta = DirectoryDelta(
             upserted=all_upserted,
             removed_dir_ids=all_removed_ids,
             full_sync=True,
+            cancel_token=cancel_token,
         )
         if self._on_delta is not None:
             self._on_delta(delta)
@@ -182,7 +187,13 @@ class DirectoryService:
                 return entry
         return None
 
-    def _scan_root(self, root: Path) -> tuple[list[DirectoryNode], list[DirectoryNode], int]:
+    def _scan_root(
+        self,
+        root: Path,
+        *,
+        cancel_token: CancellationToken | None = None,
+    ) -> tuple[list[DirectoryNode], list[DirectoryNode], int]:
+        token = cancel_token or NEVER_CANCELLED
         root_resolved = root.resolve()
         root_str = str(root_resolved)
         base_depth = len(root_resolved.parts)
@@ -194,6 +205,7 @@ class DirectoryService:
         ignore_stack: dict[str, list[str]] = {root_str: list(self.config.ignore_patterns)}
 
         for dirpath, dirnames, _filenames in os.walk(root_resolved):
+            token.raise_if_cancelled("s_dir_scan", policy="watermark_preserved")
             current = Path(dirpath)
             current_str = str(current)
             depth = len(current.parts) - base_depth
