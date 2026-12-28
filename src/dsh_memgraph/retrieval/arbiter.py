@@ -10,7 +10,7 @@ from dsh_memgraph.domain.models import (
     QueryStrategy,
     ResolvedContext,
 )
-from dsh_memgraph.domain.ports import LLMPort
+from dsh_memgraph.domain.ports import LLMPort, llm_usage_layer
 
 
 GLOBAL_CUES = (
@@ -182,15 +182,16 @@ class TwoStageArbiter:
             "严格返回 JSON: {\"strategy\": \"local\"|\"global\"|\"hybrid_escalate\", \"confidence\": float, \"reason\": str}"
         )
         try:
-            parsed = self.llm.complete_json(
-                system_prompt,
-                {
-                    "query": resolved.query,
-                    "active_project": resolved.active_project_name,
-                    "known_projects": resolved.known_project_names,
-                    "detected_days": resolved.detected_days,
-                },
-            )
+            with llm_usage_layer("L4_arbiter"):
+                parsed = self.llm.complete_json(
+                    system_prompt,
+                    {
+                        "query": resolved.query,
+                        "active_project": resolved.active_project_name,
+                        "known_projects": resolved.known_project_names,
+                        "detected_days": resolved.detected_days,
+                    },
+                )
             strategy = QueryStrategy(parsed["strategy"])
             return ArbitrationDecision(
                 strategy=strategy,

@@ -18,7 +18,7 @@ from dsh_memgraph.adapters.storage.sqlite_summary import SQLiteSummaryAdapter
 from dsh_memgraph.adapters.watcher.watchdog_adapter import WatchdogWatcherAdapter
 from dsh_memgraph.domain.config import MemGraphConfig
 from dsh_memgraph.app.event_bus import EventBus
-from dsh_memgraph.app.telemetry import ExecutionTraceHub
+from dsh_memgraph.app.telemetry import ExecutionTraceHub, TokenUsageStore
 from dsh_memgraph.domain.events import DirectoryDelta, SummarizationDelta
 from dsh_memgraph.domain.ports import (
     DayExtractorPort,
@@ -45,6 +45,7 @@ class AppContainer:
     config: MemGraphConfig
     event_bus: EventBus
     trace_hub: ExecutionTraceHub
+    token_usage: TokenUsageStore
     write_lock: threading.RLock
     sqlite_bundle: SQLiteBundle | None
     raw_memory: RawMemoryPort
@@ -89,12 +90,31 @@ def build_container(
     )
     bundle = SQLiteBundle(config.db_path) if needs_sqlite else None
 
+    bus = EventBus()
+    trace_hub = ExecutionTraceHub()
+    token_usage = TokenUsageStore(
+        file_path=(config.plugin_data_path / "token_usage.json") if needs_sqlite else None,
+        trace_hub=trace_hub,
+    )
+    write_lock = threading.RLock()
+
     resolved_raw = raw_memory or LocalFileMemoryAdapter(config.raw_memory_path)
     resolved_summary = summary_store or SQLiteSummaryAdapter(bundle)  # type: ignore[arg-type]
     resolved_directory = directory_store or SQLiteDirectoryAdapter(bundle)  # type: ignore[arg-type]
     resolved_graph = graph_store or SQLiteGraphAdapter(bundle)  # type: ignore[arg-type]
     resolved_search = search_index or SQLiteSearchIndexAdapter(bundle)  # type: ignore[arg-type]
-    resolved_llm = llm or OpenAICompatLLMAdapter(config.llm)
+    resolved_llm = llm or OpenAICompatLLMAdapter(
+        config.llm,
+        on_usage=lambda u: token_usage.record(
+            layer=str(u.get("layer") or "other"),
+            input_tokens=int(u.get("input_tokens", 0)),
+            output_tokens=int(u.get("output_tokens", 0)),
+            cache_read_tokens=int(u.get("cache_read_tokens", 0)),
+            cache_write_tokens=int(u.get("cache_write_tokens", 0)),
+            total_tokens=int(u.get("total_tokens", 0)),
+            model=u.get("model"),
+        ),
+    )
     resolved_embedding = embedding or OpenAICompatEmbeddingAdapter(config.embedding)
     resolved_watcher = watcher or WatchdogWatcherAdapter(
         ignore_patterns=config.directory.ignore_patterns,
@@ -102,10 +122,6 @@ def build_container(
         poll_interval_seconds=config.directory.poll_interval_seconds,
         prefer_watchdog=config.directory.prefer_watchdog,
     )
-
-    bus = EventBus()
-    trace_hub = ExecutionTraceHub()
-    write_lock = threading.RLock()
 
     delta_builder = OnlineDeltaGraphBuilder(
         graph_store=resolved_graph,
@@ -169,6 +185,7 @@ def build_container(
         config=config,
         event_bus=bus,
         trace_hub=trace_hub,
+        token_usage=token_usage,
         write_lock=write_lock,
         sqlite_bundle=bundle,
         raw_memory=resolved_raw,

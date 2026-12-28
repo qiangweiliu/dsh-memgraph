@@ -417,6 +417,9 @@ class ExecutionTraceHub(ExecutionObserverPort):
                 except queue.Empty:
                     pass
 
+    def broadcast_custom(self, payload: dict[str, Any], session_id: str | None = None) -> None:
+        self._broadcast(payload, session_id=session_id)
+
     def _set_thread_run(self, pipeline: PipelineKind, run_id: str) -> None:
         stack: dict[str, str] = getattr(self._local, "active_runs", None) or {}
         stack[pipeline.value] = run_id
@@ -429,3 +432,189 @@ class ExecutionTraceHub(ExecutionObserverPort):
             stack.pop(pipeline.value, None)
         if getattr(self._local, "last_run_id", None) == run_id:
             self._local.last_run_id = None
+
+
+TOKEN_LAYER_LABELS: dict[str, str] = {
+    "L1A_summarization": "L1A 总结层",
+    "L2C_community": "L2C 社区治理层",
+    "L4_arbiter": "L4 检索策略裁决",
+    "L4_push_gate_s1": "L4 注入裁决 (阶段1)",
+    "L4_push_gate_s2": "L4 渐进钻取 (阶段2)",
+    "L4_prompt_injection": "主对话记忆注入增量 (估算)",
+    "other": "其他模型调用",
+}
+
+
+class TokenUsageStore:
+    """Thread-safe, atomic JSON-backed per-layer token usage tracker."""
+
+    def __init__(
+        self,
+        file_path: "Path | None" = None,
+        trace_hub: ExecutionTraceHub | None = None,
+    ) -> None:
+        from pathlib import Path
+        import json
+        import os
+
+        self._Path = Path
+        self._json = json
+        self._os = os
+        self._lock = threading.RLock()
+        self._path = Path(file_path) if file_path is not None else None
+        self._trace_hub = trace_hub
+        self._by_layer: dict[str, dict[str, Any]] = {}
+        self._recent: list[dict[str, Any]] = []
+        self._updated_at: str | None = None
+        self._load()
+
+    def _empty_layer(self, layer: str) -> dict[str, Any]:
+        return {
+            "layer": layer,
+            "label": TOKEN_LAYER_LABELS.get(layer, layer),
+            "calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "total_tokens": 0,
+            "last_model": None,
+            "last_at": None,
+        }
+
+    def _load(self) -> None:
+        if self._path is None or not self._path.exists():
+            return
+        try:
+            raw = self._json.loads(self._path.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict):
+                if isinstance(raw.get("by_layer"), dict):
+                    self._by_layer = raw["by_layer"]
+                if isinstance(raw.get("recent"), list):
+                    self._recent = raw["recent"][:30]
+                self._updated_at = raw.get("updated_at")
+        except Exception:
+            pass
+
+    def _save_locked(self) -> None:
+        if self._path is None:
+            return
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_suffix(".tmp")
+            tmp.write_text(
+                self._json.dumps(self._snapshot_locked(), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            self._os.replace(tmp, self._path)
+        except Exception:
+            pass
+
+    def _snapshot_locked(self) -> dict[str, Any]:
+        totals = {
+            "calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "total_tokens": 0,
+        }
+        ordered_layers: dict[str, dict[str, Any]] = {}
+        keys = list(TOKEN_LAYER_LABELS.keys()) + [k for k in self._by_layer if k not in TOKEN_LAYER_LABELS]
+        for k in keys:
+            row = self._by_layer.get(k)
+            if row is None:
+                continue
+            row.setdefault("label", TOKEN_LAYER_LABELS.get(k, k))
+            ordered_layers[k] = dict(row)
+            # Exclude estimated prompt injection from real LLM billing totals
+            if k != "L4_prompt_injection":
+                totals["calls"] += int(row.get("calls", 0))
+                totals["input_tokens"] += int(row.get("input_tokens", 0))
+                totals["output_tokens"] += int(row.get("output_tokens", 0))
+                totals["cache_read_tokens"] += int(row.get("cache_read_tokens", 0))
+                totals["cache_write_tokens"] += int(row.get("cache_write_tokens", 0))
+                totals["total_tokens"] += int(row.get("total_tokens", 0))
+        return {
+            "updated_at": self._updated_at,
+            "totals": totals,
+            "by_layer": ordered_layers,
+            "recent": list(self._recent[:20]),
+        }
+
+    def record(
+        self,
+        *,
+        layer: str,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        total_tokens: int = 0,
+        model: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        layer_key = (layer or "other").strip() or "other"
+        in_t = max(0, int(input_tokens or 0))
+        out_t = max(0, int(output_tokens or 0))
+        cr_t = max(0, int(cache_read_tokens or 0))
+        cw_t = max(0, int(cache_write_tokens or 0))
+        tot_t = max(0, int(total_tokens or 0)) or (in_t + out_t + cr_t + cw_t)
+        now = _utc_now_iso()
+
+        with self._lock:
+            row = self._by_layer.get(layer_key) or self._empty_layer(layer_key)
+            row["calls"] = int(row.get("calls", 0)) + 1
+            row["input_tokens"] = int(row.get("input_tokens", 0)) + in_t
+            row["output_tokens"] = int(row.get("output_tokens", 0)) + out_t
+            row["cache_read_tokens"] = int(row.get("cache_read_tokens", 0)) + cr_t
+            row["cache_write_tokens"] = int(row.get("cache_write_tokens", 0)) + cw_t
+            row["total_tokens"] = int(row.get("total_tokens", 0)) + tot_t
+            if model:
+                row["last_model"] = str(model)
+            row["last_at"] = now
+            self._by_layer[layer_key] = row
+            self._updated_at = now
+            self._recent.insert(
+                0,
+                {
+                    "ts": now,
+                    "layer": layer_key,
+                    "label": row["label"],
+                    "model": model,
+                    "input_tokens": in_t,
+                    "output_tokens": out_t,
+                    "cache_read_tokens": cr_t,
+                    "cache_write_tokens": cw_t,
+                    "total_tokens": tot_t,
+                    "session_id": session_id,
+                },
+            )
+            self._recent = self._recent[:30]
+            self._save_locked()
+            snap = self._snapshot_locked()
+
+        if self._trace_hub is not None:
+            self._trace_hub.broadcast_custom(
+                {"event": "token_usage_updated", "usage": snap},
+                session_id=None,
+            )
+        return snap
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return self._snapshot_locked()
+
+    def reset(self) -> dict[str, Any]:
+        with self._lock:
+            self._by_layer = {}
+            self._recent = []
+            self._updated_at = _utc_now_iso()
+            self._save_locked()
+            snap = self._snapshot_locked()
+        if self._trace_hub is not None:
+            self._trace_hub.broadcast_custom(
+                {"event": "token_usage_updated", "usage": snap},
+                session_id=None,
+            )
+        return snap

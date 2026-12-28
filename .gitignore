@@ -33,3 +33,6 @@ dsh-memgraph.config.json
 .idea/
 .DS_Store
 Thumbs.db
+
+data/
+runtime/

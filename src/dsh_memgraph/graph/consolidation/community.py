@@ -14,7 +14,7 @@ from dsh_memgraph.domain.models import (
     RelationScope,
     TemporalGraphEdge,
 )
-from dsh_memgraph.domain.ports import EmbeddingPort, GraphStorePort, LLMPort, SearchIndexPort
+from dsh_memgraph.domain.ports import EmbeddingPort, GraphStorePort, LLMPort, SearchIndexPort, llm_usage_layer
 from dsh_memgraph.graph.delta_builder import make_edge_id
 
 
@@ -92,7 +92,10 @@ def rebuild_communities(
         entity_names = [m.label for m in members if m.node_type == NodeType.ENTITY][:6]
         event_titles = [e.label for e in events[:5]]
 
-        title, summary = _summarize_community(entity_names, event_titles, llm=llm)
+        summarized = _summarize_community(entity_names, event_titles, llm=llm)
+        if summarized is None:
+            continue
+        title, summary = summarized
         comm = CommunitySummary(
             community_id=comm_id,
             title=title,
@@ -158,13 +161,18 @@ def _summarize_community(
     entity_names: list[str],
     event_titles: list[str],
     llm: LLMPort | None = None,
-) -> tuple[str, str]:
+) -> tuple[str, str] | None:
     if llm is not None and llm.is_available():
         try:
-            res = llm.complete_json(
-                "请为主题社区生成简洁标题和摘要，返回 JSON: {\"title\": str, \"summary\": str}",
-                {"entities": entity_names, "events": event_titles},
-            )
+            with llm_usage_layer("L2C_community"):
+                res = llm.complete_json(
+                    "你是知识图谱社区归纳模型。判断这组实体和事件是否构成一个有实际意义的连贯主题。"
+                    "如果只是零散词偶合，返回 {\"meaningful\": false}；"
+                    "如果构成真实主题，用自然语言总结，不要堆砌关键词列表，返回 {\"meaningful\": true, \"title\": str, \"summary\": str}。",
+                    {"entities": entity_names, "events": event_titles},
+                )
+            if res.get("meaningful") is False:
+                return None
             if res.get("title") and res.get("summary"):
                 return str(res["title"]), str(res["summary"])
         except Exception:

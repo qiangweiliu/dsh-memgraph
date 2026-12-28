@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+from pathlib import Path
 from typing import Any
 
 from dsh_memgraph.domain.cancellation import CancellationToken
@@ -13,7 +16,7 @@ from dsh_memgraph.app.telemetry import (
     SYNC_STAGE_DEFS,
 )
 from dsh_memgraph.domain.events import ConsolidationReport, PipelineKind, StageState
-from dsh_memgraph.domain.exceptions import OperationCancelledError
+from dsh_memgraph.domain.exceptions import IsolationError, OperationCancelledError
 from dsh_memgraph.domain.models import (
     CommunitySummary,
     DaySummary,
@@ -45,6 +48,8 @@ class DshMemGraphPlugin:
         self,
         config: MemGraphConfig,
         *,
+        config_path: str | Path | None = None,
+        default_data_dir: str | Path | None = None,
         container: AppContainer | None = None,
         raw_memory: RawMemoryPort | None = None,
         summary_store: SummaryStorePort | None = None,
@@ -56,6 +61,27 @@ class DshMemGraphPlugin:
         watcher: FSWatcherPort | None = None,
         extractor: DayExtractorPort | None = None,
     ) -> None:
+        self._custom_ports = {
+            "raw_memory": raw_memory,
+            "summary_store": summary_store,
+            "directory_store": directory_store,
+            "graph_store": graph_store,
+            "search_index": search_index,
+            "llm": llm,
+            "embedding": embedding,
+            "watcher": watcher,
+            "extractor": extractor,
+        }
+        self._watching = False
+        self.config_path: Path | None = Path(config_path).expanduser().resolve() if config_path else None
+        env_default = os.environ.get("DSH_MEMGRAPH_DEFAULT_DATA_DIR")
+        if default_data_dir is not None:
+            self.default_data_dir: Path = Path(default_data_dir).expanduser().resolve()
+        elif env_default:
+            self.default_data_dir = Path(env_default).expanduser().resolve()
+        else:
+            # Default to <plugin_repo_root>/data so uninstalling the plugin removes all plugin data
+            self.default_data_dir = (Path(__file__).resolve().parents[3] / "data").resolve()
         self.container = container or build_container(
             config,
             raw_memory=raw_memory,
@@ -69,6 +95,138 @@ class DshMemGraphPlugin:
             extractor=extractor,
         )
         self.config = self.container.config
+
+    def get_settings(self) -> dict[str, Any]:
+        return {
+            "plugin_data_dir": str(self.config.plugin_data_path),
+            "default_data_dir": str(self.default_data_dir),
+            "is_default_dir": self.config.plugin_data_path == self.default_data_dir,
+            "config_path": str(self.config_path) if self.config_path else None,
+            "raw_memory_dir": str(self.config.raw_memory_path),
+            "db_path": str(self.config.db_path),
+            "daily_export_path": str(self.config.daily_export_path),
+            "llm_enabled": self.container.llm.is_available(),
+        }
+
+    def update_data_dir(
+        self,
+        new_data_dir: str | None,
+        *,
+        migrate_existing: bool = True,
+    ) -> dict[str, Any]:
+        """Switch plugin output/data directory at runtime, persist to config, and optionally migrate data."""
+        raw_target = (new_data_dir or "").strip()
+        target_path = Path(raw_target).expanduser().resolve() if raw_target else self.default_data_dir
+
+        new_cfg = MemGraphConfig.from_dict(self.config.to_dict())
+        new_cfg.plugin_data_dir = str(target_path)
+        new_cfg.validate_isolation()
+
+        old_dir = self.config.plugin_data_path
+        old_db = self.config.db_path
+        old_daily = self.config.daily_export_path
+        migrated = False
+
+        with self.container.write_lock:
+            was_watching = self._watching
+            if target_path != old_dir:
+                target_path.mkdir(parents=True, exist_ok=True)
+                self.container.close()
+                if migrate_existing and old_dir.exists():
+                    if old_db.exists():
+                        for suffix in ("", "-wal", "-shm"):
+                            src_file = Path(f"{old_db}{suffix}")
+                            if src_file.exists():
+                                shutil.copy2(src_file, target_path / src_file.name)
+                        migrated = True
+                    if old_daily.exists() and old_daily.is_dir():
+                        shutil.copytree(old_daily, target_path / "daily_summaries", dirs_exist_ok=True)
+                        migrated = True
+                    old_usage = old_dir / "token_usage.json"
+                    if old_usage.exists():
+                        shutil.copy2(old_usage, target_path / "token_usage.json")
+                        migrated = True
+                self.container = build_container(new_cfg, **self._custom_ports)
+                self.config = self.container.config
+                if was_watching:
+                    self.container.directory.start_watching()
+                    self._watching = True
+
+            if self.config_path is not None:
+                self.config.save(self.config_path)
+
+        res = self.get_settings()
+        res["migrated"] = migrated
+        res["previous_data_dir"] = str(old_dir)
+        return res
+
+    def get_token_usage(self) -> dict[str, Any]:
+        return self.container.token_usage.snapshot()
+
+    def record_token_usage(
+        self,
+        *,
+        layer: str,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        total_tokens: int = 0,
+        model: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self.container.token_usage.record(
+            layer=layer,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
+            total_tokens=total_tokens,
+            model=model,
+            session_id=session_id,
+        )
+
+    def reset_token_usage(self) -> dict[str, Any]:
+        return self.container.token_usage.reset()
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        """Project-centric longitudinal view: each detected workspace project + its summary + cross-day events."""
+        from dsh_memgraph.domain.models import NodeType
+
+        proj_nodes = self.container.graph_store.list_nodes(node_type=NodeType.PROJECT)
+        all_events = self.container.summary_store.list_events()
+        results: list[dict[str, Any]] = []
+        for p in proj_nodes:
+            p_path = str(p.properties.get("path") or "")
+            p_path_norm = p_path.lower().replace("/", "\\")
+            matched_events: list[dict[str, Any]] = []
+            for ev in all_events:
+                if p_path_norm and any(
+                    str(rp).lower().replace("/", "\\").startswith(p_path_norm)
+                    for rp in ev.related_paths
+                ):
+                    matched_events.append(
+                        {
+                            "event_id": ev.event_id,
+                            "day": ev.day,
+                            "event_kind": ev.event_kind,
+                            "title": ev.title,
+                            "summary": ev.summary[:200],
+                        }
+                    )
+            results.append(
+                {
+                    "project_id": p.node_id,
+                    "name": p.label,
+                    "path": p_path,
+                    "summary": str(p.properties.get("summary") or ""),
+                    "markers": list(p.properties.get("markers") or []),
+                    "event_count": len(matched_events),
+                    "recent_events": matched_events[:8],
+                }
+            )
+        results.sort(key=lambda x: (-int(x["event_count"]), str(x["name"]).lower()))
+        return results
 
     def __enter__(self) -> "DshMemGraphPlugin":
         return self

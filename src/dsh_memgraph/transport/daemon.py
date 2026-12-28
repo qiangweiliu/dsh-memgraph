@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlparse
 
 from dsh_memgraph.app.plugin import DshMemGraphPlugin
 from dsh_memgraph.domain.cancellation import CancellationToken
-from dsh_memgraph.domain.exceptions import OperationCancelledError
+from dsh_memgraph.domain.exceptions import IsolationError, OperationCancelledError
 from dsh_memgraph.transport.flow_ui import render_flow_ui_html
 
 
@@ -142,6 +142,12 @@ class LocalHTTPDaemon:
                         self._send_html(HTTPStatus.OK, render_flow_ui_html())
                     elif parsed.path == "/health":
                         self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.2.0"})
+                    elif parsed.path == "/settings":
+                        self._send_json(HTTPStatus.OK, plugin.get_settings())
+                    elif parsed.path == "/token-usage":
+                        self._send_json(HTTPStatus.OK, plugin.get_token_usage())
+                    elif parsed.path == "/projects":
+                        self._send_json(HTTPStatus.OK, {"projects": plugin.list_projects()})
                     elif parsed.path == "/status":
                         self._send_json(HTTPStatus.OK, plugin.get_execution_status(session_id=session_id))
                     elif parsed.path == "/traces":
@@ -256,6 +262,26 @@ class LocalHTTPDaemon:
                                 step_delay_ms=step_delay_ms,
                             ).to_dict(),
                         )
+                    elif parsed.path == "/settings/data-dir":
+                        res = plugin.update_data_dir(
+                            body.get("plugin_data_dir"),
+                            migrate_existing=bool(body.get("migrate_existing", True)),
+                        )
+                        self._send_json(HTTPStatus.OK, res)
+                    elif parsed.path == "/token-usage/record":
+                        res = plugin.record_token_usage(
+                            layer=str(body.get("layer") or "other"),
+                            input_tokens=int(body.get("input_tokens", 0) or 0),
+                            output_tokens=int(body.get("output_tokens", 0) or 0),
+                            cache_read_tokens=int(body.get("cache_read_tokens", 0) or 0),
+                            cache_write_tokens=int(body.get("cache_write_tokens", 0) or 0),
+                            total_tokens=int(body.get("total_tokens", 0) or 0),
+                            model=body.get("model"),
+                            session_id=session_id,
+                        )
+                        self._send_json(HTTPStatus.OK, res)
+                    elif parsed.path == "/token-usage/reset":
+                        self._send_json(HTTPStatus.OK, plugin.reset_token_usage())
                     elif parsed.path == "/query":
                         res = plugin.query(
                             query=str(body["query"]),
@@ -285,8 +311,8 @@ class LocalHTTPDaemon:
                             "partial_result": exc.partial_result,
                         },
                     )
-                except KeyError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Missing required field: {exc}"})
+                except (KeyError, ValueError, IsolationError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 except Exception as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 

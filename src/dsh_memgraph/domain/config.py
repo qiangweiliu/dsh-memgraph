@@ -54,14 +54,28 @@ class LLMConfig:
     api_base: str = "https://api.openai.com/v1"
     api_key: str | None = None
     model: str = "gpt-4o-mini"
-    timeout_seconds: float = 30.0
+    timeout_seconds: float = 60.0
     temperature: float = 0.2
+
+    def resolved_enabled(self) -> bool:
+        env_flag = os.environ.get("DSH_MEMGRAPH_LLM_ENABLED", "").strip().lower()
+        if env_flag in {"1", "true", "yes", "on"}:
+            return True
+        if env_flag in {"0", "false", "no", "off"}:
+            return False
+        return self.enabled
+
+    def resolved_api_base(self) -> str:
+        return (os.environ.get("DSH_MEMGRAPH_API_BASE") or self.api_base).strip()
+
+    def resolved_model(self) -> str:
+        return (os.environ.get("DSH_MEMGRAPH_LLM_MODEL") or self.model).strip()
 
     def resolved_api_key(self) -> str | None:
         return self.api_key or os.environ.get("DSH_MEMGRAPH_API_KEY") or os.environ.get("OPENAI_API_KEY")
 
     def is_ready(self) -> bool:
-        return self.enabled and bool(self.resolved_api_key())
+        return self.resolved_enabled() and bool(self.resolved_api_key())
 
 
 @dataclass
@@ -196,4 +210,4 @@ class MemGraphConfig:
 
     @classmethod
     def load(cls, path: str | Path) -> "MemGraphConfig":
-        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8-sig")))

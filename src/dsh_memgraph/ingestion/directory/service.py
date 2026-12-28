@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Callable
 
@@ -229,9 +231,11 @@ class DirectoryService:
 
             markers = detect_project_markers(current, self.config.project_markers)
             is_project = bool(markers)
+            proj_summary = ""
             if is_project:
                 project_roots[current_str] = current_str
                 projects_detected += 1
+                proj_summary = self._extract_project_summary(current)
 
             inherited_project = self._find_nearest_project_root(current, root_resolved, project_roots)
             inode = get_dir_inode(current)
@@ -251,6 +255,7 @@ class DirectoryService:
                 is_project=is_project,
                 project_root=inherited_project,
                 project_markers=markers,
+                project_summary=proj_summary,
                 depth=depth,
                 inode=inode,
                 exists=True,
@@ -260,6 +265,46 @@ class DirectoryService:
 
         removed = self.store.mark_missing(root_str, active_paths)
         return upserted, removed, projects_detected
+
+    @staticmethod
+    def _extract_project_summary(project_dir: Path) -> str:
+        """Read-only extraction of lightweight project description from manifests or README."""
+        parts: list[str] = []
+        pkg_json = project_dir / "package.json"
+        if pkg_json.is_file():
+            try:
+                data = json.loads(pkg_json.read_text(encoding="utf-8-sig", errors="replace")[:8192])
+                desc = str(data.get("description") or "").strip()
+                if desc:
+                    parts.append(desc[:180])
+            except Exception:
+                pass
+        pyproj = project_dir / "pyproject.toml"
+        if not parts and pyproj.is_file():
+            try:
+                txt = pyproj.read_text(encoding="utf-8-sig", errors="replace")[:4096]
+                m = re.search(r'(?m)^\s*description\s*=\s*"([^"]+)"', txt)
+                if m:
+                    parts.append(m.group(1).strip()[:180])
+            except Exception:
+                pass
+        for name in ("README.md", "readme.md", "README.txt"):
+            readme = project_dir / name
+            if readme.is_file():
+                try:
+                    raw = readme.read_text(encoding="utf-8-sig", errors="replace")[:2048]
+                    lines = [
+                        ln.strip().lstrip("#").strip()
+                        for ln in raw.splitlines()
+                        if ln.strip() and not ln.strip().startswith(("![", "[![", "```", "---", "==="))
+                    ]
+                    snippet = " — ".join(lines[:3])[:240]
+                    if snippet and snippet not in parts:
+                        parts.append(snippet)
+                except Exception:
+                    pass
+                break
+        return " | ".join(parts)[:300]
 
     @staticmethod
     def _find_nearest_project_root(

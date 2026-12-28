@@ -94,6 +94,7 @@ class OnlineDeltaGraphBuilder:
                     self.graph_store.delete_node(possible_proj)
                     self.search_index.delete_document(possible_proj)
 
+            summary_by_id = {d.dir_id: d.project_summary for d in delta.upserted if d.project_summary}
             target_dirs = all_dirs if delta.full_sync else delta.upserted
             seen_ws: set[str] = set()
 
@@ -114,6 +115,7 @@ class OnlineDeltaGraphBuilder:
                 if entry.is_project:
                     pid = project_node_id(entry.dir_id)
                     proj_id_by_root[entry.path] = pid
+                    proj_summary = entry.project_summary or summary_by_id.get(entry.dir_id, "")
                     proj_node = GraphNode(
                         node_id=pid,
                         node_type=NodeType.PROJECT,
@@ -124,10 +126,14 @@ class OnlineDeltaGraphBuilder:
                             "path": entry.path,
                             "dir_id": entry.dir_id,
                             "markers": entry.project_markers,
+                            "summary": proj_summary,
                         },
                     )
                     self.graph_store.upsert_node(proj_node)
-                    self._index_node(proj_node, body=f"project {entry.name} {entry.path} {' '.join(entry.project_markers)}")
+                    self._index_node(
+                        proj_node,
+                        body=f"project {entry.name} {entry.path} {proj_summary} {' '.join(entry.project_markers)}",
+                    )
                     self.graph_store.upsert_edge(
                         TemporalGraphEdge(
                             edge_id=make_edge_id(ws_id, EdgeType.PARENT_OF, pid),

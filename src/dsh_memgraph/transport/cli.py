@@ -118,8 +118,11 @@ def main(argv: list[str] | None = None) -> int:
             StdioMCPServer(daemon_url=daemon_url, default_session_id=session_id).serve_forever()
             return 0
 
-    cfg = _load_config(args.config)
-    with DshMemGraphPlugin(cfg) as plugin:
+    cfg_path: str | None = args.config
+    if not cfg_path and Path(DEFAULT_CONFIG_FILENAME).exists():
+        cfg_path = DEFAULT_CONFIG_FILENAME
+    cfg = _load_config(cfg_path)
+    with DshMemGraphPlugin(cfg, config_path=cfg_path) as plugin:
         if args.command == "sync":
             print(json.dumps(plugin.sync(force=args.force, session_id=args.session_id), ensure_ascii=False, indent=2))
             return 0

@@ -253,6 +253,7 @@ class DirectoryNode:
     is_project: bool = False
     project_root: str | None = None
     project_markers: list[str] = field(default_factory=list)
+    project_summary: str = ""
     depth: int = 0
     inode: str | None = None
     exists: bool = True

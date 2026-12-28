@@ -490,6 +490,61 @@ def render_flow_ui_html() -> str:
           </div>
         </div>
 
+        <div class="card">
+          <div class="section-label">
+            <span>分层 Token 消耗统计</span>
+            <button id="resetTokenBtn" class="btn" style="padding:2px 8px;font-size:11px;min-height:22px;">清零</button>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:6px;margin-bottom:10px;">
+            <div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.07);border-radius:8px;padding:7px 9px;">
+              <div style="font-size:10px;color:var(--text-muted);">辅助模型总 Token</div>
+              <div id="tokTotalVal" style="font-size:15px;font-weight:700;color:var(--accent);margin-top:2px;">0</div>
+            </div>
+            <div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.07);border-radius:8px;padding:7px 9px;">
+              <div style="font-size:10px;color:var(--text-muted);">缓存命中 (Cache Read)</div>
+              <div id="tokCacheVal" style="font-size:15px;font-weight:700;color:#42d9a8;margin-top:2px;">0</div>
+            </div>
+            <div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.07);border-radius:8px;padding:7px 9px;">
+              <div style="font-size:10px;color:var(--text-muted);">输入 (Input)</div>
+              <div id="tokInVal" style="font-size:13px;font-weight:600;margin-top:2px;">0</div>
+            </div>
+            <div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.07);border-radius:8px;padding:7px 9px;">
+              <div style="font-size:10px;color:var(--text-muted);">输出 (Output)</div>
+              <div id="tokOutVal" style="font-size:13px;font-weight:600;margin-top:2px;">0</div>
+            </div>
+          </div>
+          <div id="tokLayerList" style="display:flex;flex-direction:column;gap:6px;font-size:11px;"></div>
+        </div>
+
+        <div class="card">
+          <div class="section-label">
+            <span>存储目录设置</span>
+            <span id="settingsState" style="color:var(--text-muted);font-size:11px;"></span>
+          </div>
+          <div class="field">
+            <label>数据输出目录（默认位于插件目录内，卸载时随插件一起清理）</label>
+            <input id="dataDirInput" type="text" placeholder="留空使用插件默认目录" />
+          </div>
+          <div style="font-size:11px;color:var(--text-muted);margin:-4px 0 10px;word-break:break-all;">
+            默认目录：<span id="defaultDataDirText">—</span>
+          </div>
+          <div class="toggle-row">
+            <div>
+              <span class="toggle-title">迁移现有数据</span>
+              <span class="toggle-sub">切换目录时自动复制已有数据库与每日摘要</span>
+            </div>
+            <label class="switch">
+              <input id="migrateDataCheck" type="checkbox" checked />
+              <span class="switch-track"><span class="switch-thumb"></span></span>
+            </label>
+          </div>
+          <div class="action-row">
+            <button id="saveDataDirBtn" class="btn accent">保存并切换目录</button>
+            <button id="resetDataDirBtn" class="btn">恢复默认目录</button>
+          </div>
+          <div id="settingsMsg" style="font-size:11px;margin-top:8px;color:var(--text-muted);word-break:break-all;"></div>
+        </div>
+
         <div class="card" style="border-bottom:none;">
           <div class="section-label">
             <span>最近执行记录</span>
@@ -901,6 +956,8 @@ function connectSSE() {
           selectedRunId = run.run_id;
         }
         renderAll();
+      } else if (msg.event === "token_usage_updated" && msg.usage) {
+        renderTokenUsage(msg.usage);
       }
     } catch (_) {}
   };
@@ -944,9 +1001,110 @@ document.getElementById("cancelRunBtn").addEventListener("click", () => {
   });
 });
 
+async function loadStorageSettings() {
+  const msgEl = document.getElementById("settingsMsg");
+  const stateEl = document.getElementById("settingsState");
+  try {
+    const res = await fetch("/settings");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "加载设置失败");
+    document.getElementById("dataDirInput").value = data.plugin_data_dir || "";
+    document.getElementById("defaultDataDirText").textContent = data.default_data_dir || "—";
+    stateEl.textContent = data.is_default_dir ? "插件默认" : "自定义目录";
+    stateEl.style.color = data.is_default_dir ? "var(--ok, #42d9a8)" : "var(--accent)";
+    msgEl.textContent = `当前数据库：${data.db_path || "—"}`;
+    msgEl.style.color = "var(--text-muted)";
+  } catch (err) {
+    msgEl.textContent = `读取存储设置失败：${err.message}`;
+    msgEl.style.color = "var(--err, #f45b69)";
+  }
+}
+
+async function applyDataDir(targetDir) {
+  const msgEl = document.getElementById("settingsMsg");
+  const migrate = document.getElementById("migrateDataCheck").checked;
+  msgEl.textContent = "正在切换目录…";
+  msgEl.style.color = "var(--accent)";
+  try {
+    const res = await fetch("/settings/data-dir", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ plugin_data_dir: targetDir, migrate_existing: migrate }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "切换目录失败");
+    document.getElementById("dataDirInput").value = data.plugin_data_dir || "";
+    document.getElementById("defaultDataDirText").textContent = data.default_data_dir || "—";
+    const stateEl = document.getElementById("settingsState");
+    stateEl.textContent = data.is_default_dir ? "插件默认" : "自定义目录";
+    stateEl.style.color = data.is_default_dir ? "var(--ok, #42d9a8)" : "var(--accent)";
+    msgEl.textContent = `已切换至：${data.plugin_data_dir}${data.migrated ? "（已迁移原有数据）" : ""}`;
+    msgEl.style.color = "var(--ok, #42d9a8)";
+  } catch (err) {
+    msgEl.textContent = `切换失败：${err.message}`;
+    msgEl.style.color = "var(--err, #f45b69)";
+  }
+}
+
+document.getElementById("saveDataDirBtn").addEventListener("click", () => {
+  applyDataDir(document.getElementById("dataDirInput").value.trim());
+});
+document.getElementById("resetDataDirBtn").addEventListener("click", () => {
+  applyDataDir("");
+});
+
+function fmtNum(n) {
+  return Number(n || 0).toLocaleString("en-US");
+}
+
+function renderTokenUsage(data) {
+  const totals = (data && data.totals) || {};
+  document.getElementById("tokTotalVal").textContent = fmtNum(totals.total_tokens);
+  document.getElementById("tokCacheVal").textContent = fmtNum(totals.cache_read_tokens);
+  document.getElementById("tokInVal").textContent = fmtNum(totals.input_tokens);
+  document.getElementById("tokOutVal").textContent = fmtNum(totals.output_tokens);
+
+  const listEl = document.getElementById("tokLayerList");
+  const layers = Object.values((data && data.by_layer) || {});
+  if (!layers.length) {
+    listEl.innerHTML = `<div style="color:var(--text-muted);">尚无模型调用记录（触发同步或对话检索后自动更新）</div>`;
+    return;
+  }
+  listEl.innerHTML = layers.map(row => {
+    const modelTag = row.last_model ? ` · ${escapeHtml(row.last_model)}` : "";
+    return `
+      <div style="background:rgba(255,255,255,0.025);border:1px solid rgba(255,255,255,0.06);border-radius:7px;padding:6px 8px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <span style="font-weight:600;color:var(--text);">${escapeHtml(row.label || row.layer)}</span>
+          <span style="color:var(--accent);font-weight:600;">${fmtNum(row.total_tokens)} tok</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;color:var(--text-muted);margin-top:3px;font-size:10px;">
+          <span>${fmtNum(row.calls)} 次${modelTag}</span>
+          <span>入 ${fmtNum(row.input_tokens)} / 出 ${fmtNum(row.output_tokens)}${row.cache_read_tokens ? ` / 缓存 ${fmtNum(row.cache_read_tokens)}` : ""}</span>
+        </div>
+      </div>`;
+  }).join("");
+}
+
+async function loadTokenUsage() {
+  try {
+    const res = await fetch("/token-usage");
+    if (res.ok) renderTokenUsage(await res.json());
+  } catch (_) {}
+}
+
+document.getElementById("resetTokenBtn").addEventListener("click", async () => {
+  try {
+    const res = await fetch("/token-usage/reset", { method: "POST" });
+    if (res.ok) renderTokenUsage(await res.json());
+  } catch (_) {}
+});
+
 syncSessionOptions();
 renderAll();
 connectSSE();
+loadStorageSettings();
+loadTokenUsage();
 </script>
 </body>
 </html>

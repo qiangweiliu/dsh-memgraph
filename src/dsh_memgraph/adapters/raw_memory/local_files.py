@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
 from datetime import datetime
@@ -64,7 +65,9 @@ def _decompress_zstd(raw_bytes: bytes) -> bytes:
     try:
         import zstandard  # type: ignore[import-not-found]
 
-        return zstandard.ZstdDecompressor().decompress(raw_bytes)
+        dctx = zstandard.ZstdDecompressor()
+        with dctx.stream_reader(io.BytesIO(raw_bytes)) as reader:
+            return reader.read()
     except ImportError as exc:
         raise RuntimeError(
             "Reading .zstd DSH sessions requires Python 3.14+ (stdlib compression.zstd) or `pip install zstandard`."

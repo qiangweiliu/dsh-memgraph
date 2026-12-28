@@ -4,9 +4,27 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
+
+
+_CURRENT_LLM_LAYER: ContextVar[str] = ContextVar("dsh_memgraph_llm_layer", default="other")
+
+
+@contextmanager
+def llm_usage_layer(layer: str) -> Iterator[None]:
+    """Tag all nested LLMPort calls with the originating architectural layer for token accounting."""
+    token = _CURRENT_LLM_LAYER.set(layer)
+    try:
+        yield
+    finally:
+        _CURRENT_LLM_LAYER.reset(token)
+
+
+def get_current_llm_layer() -> str:
+    return _CURRENT_LLM_LAYER.get()
 
 from dsh_memgraph.domain.events import DirectoryDeltaItem, PipelineKind, StageState
 from dsh_memgraph.domain.models import (

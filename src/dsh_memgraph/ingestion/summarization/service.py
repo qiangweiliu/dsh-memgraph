@@ -98,23 +98,44 @@ class SummarizationService:
             )
 
         affected_days: set[str] = set()
+        full_rebuild_days: set[str] = set()
         records_by_source: dict[Path, list[RawMemoryRecord]] = {}
+        delta_records_by_day: dict[str, list[RawMemoryRecord]] = defaultdict(list)
+
         for src in changed_sources:
             token.raise_if_cancelled("s_sum_sync", policy="watermark_preserved")
             recs = self.raw_memory.read_records(src)
             records_by_source[src] = recs
-            for r in recs:
-                affected_days.add(r.day)
+            wm = self.summary_store.get_watermark(str(src))
+            _, size, _ = file_stats[src]
+            # Mem0-style incremental delta: if file only appended new lines, extract ONLY new records!
+            can_incremental = (
+                not force
+                and wm is not None
+                and wm.last_line > 0
+                and size >= wm.file_size
+            )
+            if can_incremental:
+                new_recs = [r for r in recs if (r.end_line or 0) > wm.last_line]
+                for r in new_recs:
+                    affected_days.add(r.day)
+                    delta_records_by_day[r.day].append(r)
+            else:
+                for r in recs:
+                    affected_days.add(r.day)
+                    full_rebuild_days.add(r.day)
 
         records_by_day: dict[str, list[RawMemoryRecord]] = defaultdict(list)
-        for src in sources:
-            token.raise_if_cancelled("s_sum_sync", policy="watermark_preserved")
-            recs = records_by_source.get(src)
-            if recs is None:
-                recs = self.raw_memory.read_records(src)
-            for r in recs:
-                if r.day in affected_days:
-                    records_by_day[r.day].append(r)
+        if full_rebuild_days:
+            # Only scan other files for days that truly require a full rebuild
+            for src in sources:
+                token.raise_if_cancelled("s_sum_sync", policy="watermark_preserved")
+                recs = records_by_source.get(src)
+                if recs is None:
+                    recs = self.raw_memory.read_records(src)
+                for r in recs:
+                    if r.day in full_rebuild_days:
+                        records_by_day[r.day].append(r)
 
         today_str = date.today().isoformat()
         updated_days: list[DaySummary] = []
@@ -125,13 +146,29 @@ class SummarizationService:
                 policy="watermark_preserved",
                 partial_result={"days_extracted": [d.day for d in updated_days]},
             )
-            day_records = sorted(
-                records_by_day[day],
-                key=lambda r: (r.timestamp, r.source_path, r.start_line or 0),
-            )
-            summary = self.extractor.extract_day(day, day_records)
-            for ev in summary.events:
+            existing_day = None if day in full_rebuild_days else self.summary_store.get_day_summary(day)
+            if existing_day is not None and day not in full_rebuild_days:
+                day_records = sorted(
+                    delta_records_by_day[day],
+                    key=lambda r: (r.timestamp, r.source_path, r.start_line or 0),
+                )
+            else:
+                day_records = sorted(
+                    records_by_day[day] or delta_records_by_day[day],
+                    key=lambda r: (r.timestamp, r.source_path, r.start_line or 0),
+                )
+            if not day_records:
+                continue
+            if hasattr(self.extractor, "set_prior_context"):
+                prior_items = self._collect_prior_context(day, include_same_day=existing_day)
+                self.extractor.set_prior_context(prior_items)
+            extracted = self.extractor.extract_day(day, day_records)
+            for ev in extracted.events:
                 ensure_provenance(ev)
+            if existing_day is not None and day not in full_rebuild_days:
+                summary = self._merge_day_summary(existing_day, extracted)
+            else:
+                summary = extracted
             summary.status = DayStatus.FINALIZED if day < today_str else DayStatus.ACTIVE
             with token.shield():
                 self.summary_store.save_day_summary(summary)
@@ -171,6 +208,60 @@ class SummarizationService:
                     )
                 )
         return delta
+
+    def _collect_prior_context(
+        self,
+        current_day: str,
+        limit: int = 24,
+        include_same_day: DaySummary | None = None,
+    ) -> list[dict[str, object]]:
+        """Gather recent prior events (and existing same-day events during delta merge) for state tracking."""
+        items: list[dict[str, object]] = []
+        ordered_days: list[DaySummary] = []
+        if include_same_day is not None and include_same_day.events:
+            ordered_days.append(include_same_day)
+        prior_days = [d for d in self.summary_store.list_day_summaries() if d.day < current_day and d.events]
+        prior_days.sort(key=lambda d: d.day, reverse=True)
+        ordered_days.extend(prior_days)
+        for ds in ordered_days:
+            for ev in ds.events:
+                items.append(
+                    {
+                        "event_id": ev.event_id,
+                        "day": ev.day,
+                        "event_kind": ev.event_kind,
+                        "title": ev.title,
+                        "summary": ev.summary[:220],
+                        "decisions": ev.decisions[:3],
+                        "related_paths": ev.related_paths[:3],
+                        "fact_claims": [c.to_dict() for c in ev.fact_claims[:3]],
+                    }
+                )
+                if len(items) >= limit:
+                    return items
+        return items
+
+    def _merge_day_summary(self, existing: DaySummary, delta: DaySummary) -> DaySummary:
+        """Merge newly extracted delta events into an existing DaySummary without re-extracting old turns."""
+        by_id = {e.event_id: e for e in existing.events}
+        for ev in delta.events:
+            by_id[ev.event_id] = ev
+        merged_events = sorted(by_id.values(), key=lambda e: (-e.importance, e.event_id))[: self.config.max_events_per_day]
+        merged_sources = sorted(set(existing.source_files) | set(delta.source_files))
+        top_titles = [e.title for e in merged_events[:4]]
+        overview = (
+            f"{existing.day} 共梳理 {len(merged_events)} 件实质事件：" + "；".join(top_titles)
+            if merged_events
+            else existing.overview
+        )
+        return DaySummary(
+            day=existing.day,
+            overview=overview,
+            events=merged_events,
+            source_files=merged_sources,
+            record_count=existing.record_count + delta.record_count,
+            status=existing.status,
+        )
 
     @staticmethod
     def _file_sha1(path: Path) -> str:

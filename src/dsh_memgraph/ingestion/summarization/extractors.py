@@ -10,7 +10,7 @@ from typing import Any
 
 from dsh_memgraph.domain.config import SummarizationConfig
 from dsh_memgraph.domain.models import DaySummary, FactClaim, MemoryEvent, RawMemoryRecord
-from dsh_memgraph.domain.ports import DayExtractorPort, LLMPort
+from dsh_memgraph.domain.ports import DayExtractorPort, LLMPort, llm_usage_layer
 from dsh_memgraph.ingestion.summarization.provenance import build_provenance_pointers
 
 
@@ -461,12 +461,16 @@ class HeuristicExtractor(DayExtractor):
 
 
 class LLMExtractor(DayExtractor):
-    """LLM-powered daily extractor using L0 LLMPort with automatic Heuristic fallback."""
+    """LLM-powered daily extractor using L0 LLMPort with cross-session state evolution & Heuristic fallback."""
 
     def __init__(self, llm: LLMPort, config: SummarizationConfig | None = None) -> None:
         self.llm = llm
         self.config = config or SummarizationConfig()
         self._fallback = HeuristicExtractor(self.config)
+        self._prior_context: list[dict[str, Any]] = []
+
+    def set_prior_context(self, prior_items: list[dict[str, Any]]) -> None:
+        self._prior_context = list(prior_items or [])
 
     def extract_day(self, day: str, records: list[RawMemoryRecord]) -> DaySummary:
         if not self.llm.is_available() or not records:
@@ -478,75 +482,181 @@ class LLMExtractor(DayExtractor):
 
     def _extract_via_llm(self, day: str, records: list[RawMemoryRecord]) -> DaySummary:
         by_id = {r.record_id: r for r in records}
-        payload = {
-            "day": day,
-            "records": [
-                {
-                    "record_id": r.record_id,
-                    "timestamp": r.timestamp,
-                    "session_id": r.session_id,
-                    "cwd": r.cwd,
-                    "tags": list(r.tags),
-                    "content": r.content[:600],
-                }
-                for r in records[:80]
-            ],
-        }
+        batches = self._build_llm_batches(records, max_records=36, max_chars=14000)
+
         system_prompt = (
-            "你是 dsh-memgraph L1A 总结子层引擎。请严格过滤连通性测试/占位文本/元记忆查询，"
-            "仅提炼真实的业务任务与技术决策，返回 JSON: {\"overview\": str, \"events\": [{\"title\": str, "
-            "\"summary\": str, \"event_kind\": \"task\"|\"decision\"|\"discussion\", \"importance\": float, "
-            "\"confidence\": float, \"decisions\": [str], \"entities\": [str], \"related_paths\": [str], "
-            "\"fact_claims\": [{\"subject\": str, \"predicate\": str, \"obj\": str}], \"record_ids\": [str]}]}。"
+            "你是 dsh-memgraph 的工作日志与记忆提炼模型（CoALA 双层保留原则）。"
+            "你会收到某一天的原始对话记录（每条包含 record_id、role、timestamp、cwd、content），以及此前已记录的近期事项 prior_open_items。\n"
+            "请遵守以下原则：\n"
+            "1. **禁止过度过滤日常工作**：凡是真实发生的工作与操作（写代码、改 UI、跑测试/基准、安装配置、排查报错、渲染视频、调研方案、文档编写等），"
+            "即使只是阶段性操作，也要作为工作日志（task/worklog）保留下来，绝不要以“不够长期”为由丢弃！\n"
+            "2. **仅过滤纯噪声与自我指涉**：只跳过纯连通性测试（如 hi/test/123）、无实质内容的寒暄、反复出现的常驻系统/方法论模板提示词，"
+            "以及“盘点本机历史记忆”的元查询及其盘点回声。\n"
+            "3. **保留负向约束与踩坑教训（Anti-Patterns）**：除了正向结论，还要明确记录失败原因、限制条件和“不能怎么做”（写入 decisions 或标记为 constraint）。\n"
+            "4. **严格区分发言主体**：在 summary 中明确区分“用户诉求/已确认决定”与“助手执行/分析/待确认推测”。\n"
+            "5. **按真实主题切分与去重**：同一会话包含多个主题时拆成独立事件；重复记录合并为一条。\n"
+            "6. **跨会话状态演进（ADD / UPDATE / RESOLVE）**：对照 prior_open_items，若今天修复了旧缺陷、完成了待办或推翻了旧方案，"
+            "在 state_updates 中显式记录 {\"action\": \"resolve\"|\"supersede\"|\"update\", \"target_event_id\": str, "
+            "\"subject\": str, \"predicate\": str, \"obj\": str, \"note\": str}。\n"
+            "7. **严格绑定溯源**：每条事件必须在 record_ids 中列出它所依据的原始 record_id。\n"
+            "仅返回 JSON 对象：\n"
+            "{\"overview\": str, \"events\": [{\"title\": str, \"summary\": str, "
+            "\"event_kind\": \"task\"|\"decision\"|\"discussion\"|\"preference\"|\"constraint\", "
+            "\"importance\": float, \"decisions\": [str], \"entities\": [str], \"related_paths\": [str], "
+            "\"fact_claims\": [{\"subject\": str, \"predicate\": str, \"obj\": str}], "
+            "\"state_updates\": [{\"action\": \"resolve\"|\"supersede\"|\"update\", \"target_event_id\": str, "
+            "\"subject\": str, \"predicate\": str, \"obj\": str, \"note\": str}], \"record_ids\": [str]}]}\n"
+            "仅当本批次确实全为纯寒暄/连通性测试/模板回声时，才返回 {\"overview\": \"\", \"events\": []}。"
         )
-        parsed: dict[str, Any] = self.llm.complete_json(system_prompt, payload)
-        events: list[MemoryEvent] = []
-        for idx, item in enumerate(parsed.get("events", [])[: self.config.max_events_per_day], start=1):
-            ref_records = [by_id[rid] for rid in item.get("record_ids", []) if rid in by_id] or records
-            provenance = build_provenance_pointers(ref_records)
-            occurred_at = sorted(r.timestamp for r in ref_records if r.timestamp)[-1]
-            paths = list(item.get("related_paths", []))
-            for rec in ref_records:
-                for p in extract_paths(rec.content, rec.cwd):
-                    if p not in paths:
-                        paths.append(p)
-            claims = [
-                FactClaim(
-                    subject=str(c["subject"]),
-                    predicate=str(c["predicate"]),
-                    obj=str(c["obj"]),
-                    occurred_at=occurred_at,
+
+        all_events: list[MemoryEvent] = []
+        overviews: list[str] = []
+
+        for batch in batches:
+            payload: dict[str, Any] = {
+                "day": day,
+                "records": [
+                    {
+                        "record_id": r.record_id,
+                        "role": r.role,
+                        "timestamp": r.timestamp,
+                        "session_id": r.session_id,
+                        "cwd": r.cwd,
+                        "content": r.content[:800],
+                    }
+                    for r in batch
+                ],
+            }
+            if self._prior_context:
+                payload["prior_open_items"] = self._prior_context[:24]
+            with llm_usage_layer("L1A_summarization"):
+                parsed: dict[str, Any] = self.llm.complete_json(system_prompt, payload)
+            ov = str(parsed.get("overview") or "").strip()
+            if ov:
+                overviews.append(ov)
+
+            for item in parsed.get("events", []):
+                if not isinstance(item, dict):
+                    continue
+                ref_records = [by_id[rid] for rid in item.get("record_ids", []) if rid in by_id] or batch
+                provenance = build_provenance_pointers(ref_records)
+                occurred_at = sorted(r.timestamp for r in ref_records if r.timestamp)[-1]
+                paths = list(item.get("related_paths", []))
+                for rec in ref_records:
+                    for p in extract_paths(rec.content, rec.cwd):
+                        if p not in paths:
+                            paths.append(p)
+                claims = [
+                    FactClaim(
+                        subject=str(c["subject"]),
+                        predicate=str(c["predicate"]),
+                        obj=str(c["obj"]),
+                        occurred_at=occurred_at,
+                    )
+                    for c in item.get("fact_claims", [])
+                    if isinstance(c, dict) and c.get("subject") and c.get("predicate") and c.get("obj")
+                ]
+                decisions = [str(d) for d in item.get("decisions", []) if str(d).strip()]
+                for upd in item.get("state_updates", []):
+                    if not isinstance(upd, dict):
+                        continue
+                    action = str(upd.get("action") or "update").strip().lower()
+                    target_eid = str(upd.get("target_event_id") or "").strip()
+                    subj = str(upd.get("subject") or target_eid or "").strip()
+                    pred = str(upd.get("predicate") or "status").strip()
+                    obj_val = str(upd.get("obj") or action).strip()
+                    note = str(upd.get("note") or "").strip()
+                    if subj and pred and obj_val:
+                        claims.append(
+                            FactClaim(
+                                subject=subj,
+                                predicate=pred,
+                                obj=obj_val,
+                                occurred_at=occurred_at,
+                            )
+                        )
+                    tag = f"[状态演进:{action}" + (f" {target_eid}" if target_eid else "") + "]"
+                    line = f"{tag} {note or f'{subj} {pred} -> {obj_val}'}"
+                    if line not in decisions:
+                        decisions.append(line)
+                title = str(item.get("title") or "").strip()
+                summary = str(item.get("summary") or "").strip()
+                if not title and not summary:
+                    continue
+                title = title or summary[:64]
+                kind = str(item.get("event_kind") or "task").strip().lower()
+                if kind not in {"task", "decision", "discussion", "preference", "constraint"}:
+                    kind = "task"
+                idx = len(all_events) + 1
+                seed = f"{day}:{idx}:{title}:{ref_records[0].record_id}"
+                event_id = f"evt:{day}:{hashlib.sha1(seed.encode('utf-8')).hexdigest()[:10]}"
+                all_events.append(
+                    MemoryEvent(
+                        event_id=event_id,
+                        day=day,
+                        title=title,
+                        summary=summary or title,
+                        occurred_at=occurred_at,
+                        importance=max(0.0, min(1.0, float(item.get("importance", 0.75)))),
+                        event_kind=kind,
+                        source_turns=len(ref_records),
+                        confidence=float(item.get("confidence", 0.85)),
+                        decisions=decisions,
+                        fact_claims=claims,
+                        entities=[str(e) for e in item.get("entities", []) if str(e).strip()],
+                        related_paths=paths,
+                        provenance=provenance,
+                    )
                 )
-                for c in item.get("fact_claims", [])
-                if isinstance(c, dict) and c.get("subject") and c.get("predicate") and c.get("obj")
-            ]
-            if not claims:
-                claims = extract_fact_claims(ref_records)
-            title = str(item.get("title") or f"{day} 事件 {idx}")
-            seed = f"{day}:{idx}:{title}"
-            event_id = f"evt:{day}:{hashlib.sha1(seed.encode('utf-8')).hexdigest()[:10]}"
-            events.append(
-                MemoryEvent(
-                    event_id=event_id,
-                    day=day,
-                    title=title,
-                    summary=str(item.get("summary") or title),
-                    occurred_at=occurred_at,
-                    importance=float(item.get("importance", 0.75)),
-                    event_kind=str(item.get("event_kind", "task")),
-                    source_turns=len(ref_records),
-                    confidence=float(item.get("confidence", 0.85)),
-                    decisions=[str(d) for d in item.get("decisions", [])],
-                    fact_claims=claims,
-                    entities=[str(e) for e in item.get("entities", [])],
-                    related_paths=paths,
-                    provenance=provenance,
-                )
+
+        events = all_events[: self.config.max_events_per_day]
+        events.sort(key=lambda e: (-e.importance, e.event_id))
+        overview = (
+            "；".join(overviews)[:360]
+            if overviews
+            else (
+                f"{day} 共梳理 {len(events)} 件工作记录"
+                if events
+                else f"{day} 共扫描 {len(records)} 条原始会话记录，经筛选未生成工作事件（可能为轻量交互或尚未同步；如需核实请查阅源文件或工作区产物）。"
             )
+        )
         return DaySummary(
             day=day,
-            overview=str(parsed.get("overview") or f"{day} 共梳理 {len(events)} 件实质事件"),
+            overview=overview,
             events=events,
             source_files=sorted({r.source_path for r in records}),
             record_count=len(records),
         )
+
+    @staticmethod
+    def _build_llm_batches(
+        records: list[RawMemoryRecord],
+        *,
+        max_records: int = 36,
+        max_chars: int = 14000,
+    ) -> list[list[RawMemoryRecord]]:
+        """Group records by session while keeping each LLM call within a safe context budget."""
+        batches: list[list[RawMemoryRecord]] = []
+        current: list[RawMemoryRecord] = []
+        current_chars = 0
+        current_sess: str | None = None
+
+        for rec in records:
+            rec_chars = min(len(rec.content), 800) + 120
+            sess_changed = current and rec.session_id and current_sess and rec.session_id != current_sess
+            if current and (
+                len(current) >= max_records
+                or current_chars + rec_chars > max_chars
+                or (sess_changed and len(current) >= 12)
+            ):
+                batches.append(current)
+                current = []
+                current_chars = 0
+            current.append(rec)
+            current_chars += rec_chars
+            if rec.session_id:
+                current_sess = rec.session_id
+
+        if current:
+            batches.append(current)
+        return batches
