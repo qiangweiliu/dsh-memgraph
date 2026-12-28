@@ -159,6 +159,9 @@ class MemoryEvent:
     summary: str
     occurred_at: str            # ISO-8601 real-world event timestamp
     importance: float = 0.7
+    event_kind: str = "task"    # "task" | "decision" | "discussion"
+    source_turns: int = 1
+    confidence: float = 0.8
     decisions: list[str] = field(default_factory=list)
     fact_claims: list[FactClaim] = field(default_factory=list)
     entities: list[str] = field(default_factory=list)
@@ -175,6 +178,9 @@ class MemoryEvent:
             "summary": self.summary,
             "occurred_at": self.occurred_at,
             "importance": self.importance,
+            "event_kind": self.event_kind,
+            "source_turns": self.source_turns,
+            "confidence": self.confidence,
             "decisions": list(self.decisions),
             "fact_claims": [c.to_dict() for c in self.fact_claims],
             "entities": list(self.entities),
@@ -193,6 +199,9 @@ class MemoryEvent:
             summary=str(data["summary"]),
             occurred_at=str(data.get("occurred_at") or f"{data['day']}T00:00:00"),
             importance=float(data.get("importance", 0.7)),
+            event_kind=str(data.get("event_kind", "task")),
+            source_turns=int(data.get("source_turns", 1)),
+            confidence=float(data.get("confidence", 0.8)),
             decisions=list(data.get("decisions", [])),
             fact_claims=[FactClaim.from_dict(c) for c in data.get("fact_claims", [])],
             entities=list(data.get("entities", [])),
@@ -473,6 +482,9 @@ class RetrievalHit:
     score: float
     scope_used: str             # "local" | "global"
     day: str | None = None
+    event_kind: str | None = None
+    source_turns: int | None = None
+    confidence: float | None = None
     arm_ranks: dict[str, int] = field(default_factory=dict)
     related_paths: list[str] = field(default_factory=list)
     related_nodes: list[dict[str, Any]] = field(default_factory=list)
@@ -488,6 +500,9 @@ class RetrievalHit:
             "score": round(self.score, 5),
             "scope_used": self.scope_used,
             "day": self.day,
+            "event_kind": self.event_kind,
+            "source_turns": self.source_turns,
+            "confidence": self.confidence,
             "arm_ranks": dict(self.arm_ranks),
             "related_paths": list(self.related_paths),
             "related_nodes": list(self.related_nodes),

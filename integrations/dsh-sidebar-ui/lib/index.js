@@ -196,38 +196,93 @@ function isAuxiliaryLlmCall(options) {
   return false;
 }
 
+const KIND_LABELS = {
+  task: '真实任务',
+  decision: '技术决策',
+  discussion: '技术讨论',
+};
+
+function formatHitBadge(h) {
+  const parts = [];
+  if (h.day) parts.push(h.day);
+  if (h.event_kind) parts.push(KIND_LABELS[h.event_kind] || h.event_kind);
+  else if (h.node_type) parts.push(h.node_type);
+  if (h.source_turns) parts.push(`${h.source_turns}条记录`);
+  if (typeof h.confidence === 'number') parts.push(`置信度 ${h.confidence.toFixed(2)}`);
+  return parts.length ? `[${parts.join(' | ')}] ` : '';
+}
+
 function formatMemoryContextBlock(queryRes, daysList) {
   const decision = queryRes?.decision || {};
+  const detectedDays = Array.isArray(decision.detected_days) ? decision.detected_days : [];
   const hits = Array.isArray(queryRes?.hits) ? queryRes.hits : [];
-  const days = Array.isArray(daysList) ? daysList : [];
-  if (hits.length === 0 && days.length === 0) return '';
+  const nonEmptyDays = Array.isArray(daysList)
+    ? daysList.filter((d) => Array.isArray(d.events) && d.events.length > 0)
+    : [];
+
+  // Branch A: User asked for explicit date(s), and strict temporal filter found 0 records -> explicit Abstention block
+  if (detectedDays.length > 0 && hits.length === 0) {
+    return [
+      '<dsh-memgraph-memory status="empty_for_time_window">',
+      `[检索状态] 已在本地记忆图谱中严格按时间窗口 [${detectedDays.join(', ')}] 检索，命中 0 条真实记录。`,
+      '[回答约束]',
+      `1. 请如实告知用户：本地记忆图谱中未记录 ${detectedDays.join(' / ')} 的实质任务或对话。`,
+      '2. 严禁拿其他日期的历史记录凑数、外推或编造。',
+      '</dsh-memgraph-memory>',
+    ].join('\n');
+  }
+
+  // Branch B: Strict temporal window with actual hits -> ONLY show in-window hits, never mix other days
+  if (detectedDays.length > 0 && hits.length > 0) {
+    const lines = [
+      `<dsh-memgraph-memory status="grounded_time_window" days="${detectedDays.join(',')}">`,
+      `[检索状态] 已严格按时间窗口 [${detectedDays.join(', ')}] 检索本机记忆图谱，命中 ${hits.length} 条记录（以下为辅助参考，若未覆盖用户具体追问请如实说明）：`,
+    ];
+    hits.slice(0, 6).forEach((h, idx) => {
+      const badge = formatHitBadge(h);
+      const summary = String(h.summary || h.title || '').replace(/\s+/g, ' ').slice(0, 220);
+      const prov = Array.isArray(h.provenance) && h.provenance[0]
+        ? ` | 溯源: ${h.provenance[0].source_path}${h.provenance[0].start_line ? `:L${h.provenance[0].start_line}` : ''}`
+        : '';
+      lines.push(`${idx + 1}. ${badge}${h.title}: ${summary}${prov}`);
+    });
+    lines.push('</dsh-memgraph-memory>');
+    return lines.join('\n');
+  }
+
+  // Branch C: Broad/open query (no specific date window)
+  if (hits.length === 0 && nonEmptyDays.length === 0) return '';
 
   const lines = [
-    '<dsh-memgraph-memory>',
-    '[dsh-memgraph 全局记忆图谱已激活] 以下是本机 DeepSeek Harness 全局记忆图谱插件针对当前问题实时检索到的真实本机历史记录、项目目录与每日摘要（请直接基于以下真实记录回答用户，不要声称无法访问本机历史）：',
+    '<dsh-memgraph-memory status="grounded_open">',
+    '[dsh-memgraph 辅助记忆参考] 以下是本机已索引的历史任务与目录图谱片段（非全量记录）。',
+    '[回答约束] 仅在以下证据确实回答了用户问题时引用；若未查到用户所问的特定日期或事项，请如实告知“图谱中未查到相关记录”，严禁拿无关日期凑数或编造。',
     `- 裁决策略: ${decision.strategy || 'global'}${decision.escalated_to_global ? ' (局部不足已自动升级全局)' : ''}`,
   ];
 
   if (hits.length > 0) {
     lines.push('\n### 1. 图谱相关记忆命中 (PPR + FTS5 RRF)');
     hits.slice(0, 6).forEach((h, idx) => {
-      const dayTag = h.day ? `[${h.day}] ` : '';
+      const badge = formatHitBadge(h);
       const summary = String(h.summary || h.title || '').replace(/\s+/g, ' ').slice(0, 220);
       const prov = Array.isArray(h.provenance) && h.provenance[0]
         ? ` | 溯源: ${h.provenance[0].source_path}${h.provenance[0].start_line ? `:L${h.provenance[0].start_line}` : ''}`
         : '';
-      lines.push(`${idx + 1}. ${dayTag}(${h.node_type}/${h.scope_used}) ${h.title}: ${summary}${prov}`);
+      lines.push(`${idx + 1}. ${badge}${h.title}: ${summary}${prov}`);
     });
   }
 
-  if (days.length > 0) {
-    lines.push('\n### 2. 本机按天重要事件时间线（最近 10 天）');
-    days.slice(0, 10).forEach((d) => {
-      const evTitles = Array.isArray(d.events)
-        ? d.events.slice(0, 3).map((e) => String(e.title || '').replace(/\s+/g, ' ').slice(0, 70)).filter(Boolean)
-        : [];
-      const overview = evTitles.length ? evTitles.join('；') : String(d.overview || '').slice(0, 120);
-      lines.push(`- ${d.day} (${d.record_count || 0} 条记录): ${overview}`);
+  if (nonEmptyDays.length > 0) {
+    lines.push('\n### 2. 本机实质任务时间线（仅含通过质量门控的真实记录）');
+    nonEmptyDays.slice(0, 10).forEach((d) => {
+      const evTitles = d.events
+        .slice(0, 3)
+        .map((e) => {
+          const kLabel = KIND_LABELS[e.event_kind] || '任务';
+          return `[${kLabel}] ${String(e.title || '').replace(/\s+/g, ' ').slice(0, 70)}`;
+        })
+        .filter(Boolean);
+      lines.push(`- ${d.day}: ${evTitles.join('；')}`);
     });
   }
 
@@ -524,25 +579,29 @@ export function apply(ctx, config = {}) {
             const ok = await ensureDaemon();
             if (ok && !options.signal?.aborted) {
               const reqId = `dsh-push-${randomUUID().slice(0, 8)}`;
-              const [qResp, dResp] = await Promise.all([
-                callDaemonJson(daemonUrl, 'POST', '/query', {
-                  body: {
-                    query: userQuery.slice(0, 1000),
-                    session_id: sessionId,
-                    request_id: reqId,
-                    cwd,
-                    top_k: 6,
-                    hydrate: false,
-                  },
-                  requestId: reqId,
-                  signal: options.signal,
-                  timeoutMs: 4000,
-                }),
-                callDaemonJson(daemonUrl, 'GET', '/days', {
-                  signal: options.signal,
-                  timeoutMs: 2500,
-                }).catch(() => ({ status: 200, data: [] })),
-              ]);
+              const qResp = await callDaemonJson(daemonUrl, 'POST', '/query', {
+                body: {
+                  query: userQuery.slice(0, 1000),
+                  session_id: sessionId,
+                  request_id: reqId,
+                  cwd,
+                  top_k: 6,
+                  hydrate: false,
+                },
+                requestId: reqId,
+                signal: options.signal,
+                timeoutMs: 4000,
+              });
+
+              const hasStrictDays = Array.isArray(qResp.data?.decision?.detected_days)
+                && qResp.data.decision.detected_days.length > 0;
+              // Only fetch multi-day overview timeline when user did NOT constrain to specific date(s)
+              const dResp = hasStrictDays
+                ? { status: 200, data: [] }
+                : await callDaemonJson(daemonUrl, 'GET', '/days', {
+                    signal: options.signal,
+                    timeoutMs: 2500,
+                  }).catch(() => ({ status: 200, data: [] }));
 
               const memoryBlock = formatMemoryContextBlock(qResp.data, dResp.data);
               if (memoryBlock && !options.signal?.aborted) {

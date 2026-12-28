@@ -188,6 +188,11 @@ class RetrievalService:
         else:
             self.observer.update_stage(run_id, "q_hydrate", StageState.SKIPPED, summary="未开启 hydrate，返回轻量摘要+溯源指针")
 
+        if decision.detected_days and not hits:
+            decision.reasons.append(
+                f"Strict temporal filter active: no records found for {decision.detected_days}"
+            )
+
         token.raise_if_cancelled("q_output", policy="immediate_abort")
         return QueryResult(query=ctx.query, decision=decision, hits=hits)
 

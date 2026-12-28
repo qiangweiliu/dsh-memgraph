@@ -1,4 +1,4 @@
-"""L4 Stage 1: Context Grounding (CWD/project anchor + temporal & time-travel extraction)."""
+"""L4 Stage 1: Context Grounding (CWD/project anchor + strict temporal window extraction)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,9 @@ from dsh_memgraph.domain.ports import GraphScopePort, GraphStorePort
 
 
 EXPLICIT_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+ZH_MONTH_DAY_RE = re.compile(r"(?<!\d)(1[0-2]|0?[1-9])月(3[01]|[12]\d|0?[1-9])[日号]?")
+SHORT_MD_RE = re.compile(r"(?<!\d-)(?<!\d)(1[0-2]|0?[1-9])-(3[01]|[12]\d|0?[1-9])(?!-\d)(?!\d)")
+RECENT_DAYS_RE = re.compile(r"(?:最近|近|past\s+|last\s+)(\d{1,2})\s*(?:天|日|days?)", re.IGNORECASE)
 
 HISTORY_CUES = (
     "之前用", "原来用", "曾经", "历史", "以前用", "改之前", "迁移前", "旧方案",
@@ -17,25 +20,52 @@ HISTORY_CUES = (
 )
 
 
+def _resolve_month_day(month: int, day_num: int, ref: date) -> str | None:
+    try:
+        candidate = date(ref.year, month, day_num)
+    except ValueError:
+        return None
+    if candidate > ref + timedelta(days=7):
+        try:
+            candidate = date(ref.year - 1, month, day_num)
+        except ValueError:
+            return None
+    return candidate.isoformat()
+
+
 def extract_target_days(query: str, reference_day: date | None = None) -> list[str]:
+    """Parse explicit dates, relative Chinese/English day references, and recent N-day windows."""
     ref = reference_day or date.today()
     days: list[str] = []
+
+    def _add(iso: str | None) -> None:
+        if iso and iso not in days:
+            days.append(iso)
+
     for m in EXPLICIT_DATE_RE.findall(query):
-        if m not in days:
-            days.append(m)
+        _add(m)
+
+    for m_str, d_str in ZH_MONTH_DAY_RE.findall(query):
+        _add(_resolve_month_day(int(m_str), int(d_str), ref))
+
+    # Strip full YYYY-MM-DD before matching standalone MM-DD (e.g. "12-27")
+    stripped_full = EXPLICIT_DATE_RE.sub(" ", query)
+    for m_str, d_str in SHORT_MD_RE.findall(stripped_full):
+        _add(_resolve_month_day(int(m_str), int(d_str), ref))
+
     low = query.lower()
-    if "今天" in query or "today" in low:
-        d = ref.isoformat()
-        if d not in days:
-            days.append(d)
-    if "昨天" in query or "yesterday" in low:
-        d = (ref - timedelta(days=1)).isoformat()
-        if d not in days:
-            days.append(d)
+    if "今天" in query or "今日" in query or "today" in low:
+        _add(ref.isoformat())
+    if "昨天" in query or "昨日" in query or "yesterday" in low:
+        _add((ref - timedelta(days=1)).isoformat())
     if "前天" in query:
-        d = (ref - timedelta(days=2)).isoformat()
-        if d not in days:
-            days.append(d)
+        _add((ref - timedelta(days=2)).isoformat())
+
+    for n_str in RECENT_DAYS_RE.findall(query):
+        n = max(1, min(30, int(n_str)))
+        for offset in range(n):
+            _add((ref - timedelta(days=offset)).isoformat())
+
     return days
 
 

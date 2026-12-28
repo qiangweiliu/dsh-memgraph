@@ -106,12 +106,18 @@ class GraphPPRArm:
         q_tokens = _tokenize(query)
         day_set = set(detected_days)
 
-        # Build personalization seed vector from lexical + alias + day matches
+        # Build personalization seed vector; under strict day_set, restrict seeds to target days
         seeds: dict[str, float] = {}
         for nid, node in nodes.items():
+            if day_set:
+                if node.day not in day_set:
+                    continue
+                if node.node_type == NodeType.DAY and int(node.properties.get("event_count", 0)) == 0:
+                    continue
+                score = max(0.95, self._seed_match(query, q_tokens, node))
+                seeds[nid] = score
+                continue
             score = self._seed_match(query, q_tokens, node)
-            if node.day and node.day in day_set:
-                score = max(score, 0.95)
             if score > 0.05:
                 seeds[nid] = score
 
@@ -153,6 +159,11 @@ class GraphPPRArm:
             node = nodes.get(nid)
             if node is None or node.node_type not in allowed_types:
                 continue
+            if day_set:
+                if node.day not in day_set:
+                    continue
+                if node.node_type == NodeType.DAY and int(node.properties.get("event_count", 0)) == 0:
+                    continue
             if ppr_score < 0.005:
                 continue
             # Combine direct seed match + PPR associative mass + optional local anchor proximity

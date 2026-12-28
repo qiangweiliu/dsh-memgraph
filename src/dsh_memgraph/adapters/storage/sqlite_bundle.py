@@ -111,6 +111,16 @@ class SQLiteBundle:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_events_day ON memory_events(day);")
+            # Forward-compatible schema evolution for event quality & transparency metadata
+            for col_ddl in (
+                "ALTER TABLE memory_events ADD COLUMN event_kind TEXT NOT NULL DEFAULT 'task'",
+                "ALTER TABLE memory_events ADD COLUMN source_turns INTEGER NOT NULL DEFAULT 1",
+                "ALTER TABLE memory_events ADD COLUMN confidence REAL NOT NULL DEFAULT 0.8",
+            ):
+                try:
+                    conn.execute(col_ddl)
+                except sqlite3.OperationalError:
+                    pass
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS directories (

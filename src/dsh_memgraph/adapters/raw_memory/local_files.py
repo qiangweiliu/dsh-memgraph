@@ -18,6 +18,40 @@ DATE_IN_NAME_RE = re.compile(r"(20\d{2}-\d{2}-\d{2})")
 ISO_TS_RE = re.compile(r"(20\d{2}-\d{2}-\d{2})[T\s](\d{2}:\d{2}(?::\d{2})?)")
 MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 
+# Assistant self-echo & refusal phrases that must NEVER be re-ingested into memory (breaks feedback loop)
+MEMORY_ECHO_MARKERS = (
+    "<dsh-memgraph-memory>",
+    "dsh-memgraph 全局记忆图谱",
+    "根据本机 DSH 会话历史记忆图谱",
+    "根据本机记忆图谱",
+    "根据本机的记忆图谱",
+    "记忆图谱记录",
+    "我没有访问你本地PC",
+    "我没有访问你本地 PC",
+    "无法访问你本地PC",
+    "无法访问你本地 PC",
+    "我无法访问你本地",
+    "当前记忆图谱中未检索到",
+    "No substantive task has been started",
+    "connectivity/smoke-test",
+)
+
+SCAFFOLD_HEADING_RE = re.compile(
+    r"^\s*#{1,6}\s*(?:Primary Request and Intent|Key Technical Concepts|Key Context|Files and Code Sections|"
+    r"Errors and Fixes|Problem Solving|All user messages|Pending Tasks|Current Work|Current Progress|"
+    r"Next Steps|Recent Actions|Optional Next Step|Context Checkpoint|System Reminder|Conversation Summary)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_scaffold_headings(text: str) -> str:
+    kept = [line for line in text.splitlines() if not SCAFFOLD_HEADING_RE.match(line)]
+    return "\n".join(kept).strip()
+
+
+def _is_memory_echo(text: str) -> bool:
+    return any(marker in text for marker in MEMORY_ECHO_MARKERS)
+
 
 def _decompress_zstd(raw_bytes: bytes) -> bytes:
     """Decompress zstd payload using Python 3.14+ stdlib `compression.zstd` or optional `zstandard`."""
@@ -208,7 +242,7 @@ class LocalFileMemoryAdapter(RawMemoryPort):
                     data = obj.get("data") or {}
                     msg = data.get("message") or {}
                     content = _extract_text_blocks(msg.get("content"), include_reasoning=False)
-                    if content:
+                    if content and not _is_memory_echo(content):
                         day, ts = self._extract_day_and_ts(obj.get("time"), fallback_day)
                         records.append(
                             RawMemoryRecord(
@@ -229,8 +263,8 @@ class LocalFileMemoryAdapter(RawMemoryPort):
 
                 if ev_type == "compaction/summary":
                     data = obj.get("data") or {}
-                    content = _extract_text_blocks(data.get("summary"))
-                    if content:
+                    content = _strip_scaffold_headings(_extract_text_blocks(data.get("summary")))
+                    if content and not _is_memory_echo(content):
                         day, ts = self._extract_day_and_ts(obj.get("time"), fallback_day)
                         records.append(
                             RawMemoryRecord(

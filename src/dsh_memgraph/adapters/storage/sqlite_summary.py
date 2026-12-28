@@ -93,10 +93,11 @@ class SQLiteSummaryAdapter(SummaryStorePort):
                     """
                     INSERT INTO memory_events (
                         event_id, day, title, summary, occurred_at, importance,
+                        event_kind, source_turns, confidence,
                         decisions_json, fact_claims_json, entities_json, related_paths_json,
                         provenance_json, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         ev.event_id,
@@ -105,6 +106,9 @@ class SQLiteSummaryAdapter(SummaryStorePort):
                         ev.summary,
                         ev.occurred_at,
                         ev.importance,
+                        ev.event_kind,
+                        ev.source_turns,
+                        ev.confidence,
                         json.dumps(ev.decisions, ensure_ascii=False),
                         json.dumps([c.to_dict() for c in ev.fact_claims], ensure_ascii=False),
                         json.dumps(ev.entities, ensure_ascii=False),
@@ -160,6 +164,7 @@ class SQLiteSummaryAdapter(SummaryStorePort):
 
     @staticmethod
     def _row_to_event(row: sqlite3.Row) -> MemoryEvent:
+        keys = set(row.keys())
         return MemoryEvent(
             event_id=row["event_id"],
             day=row["day"],
@@ -167,6 +172,9 @@ class SQLiteSummaryAdapter(SummaryStorePort):
             summary=row["summary"],
             occurred_at=row["occurred_at"],
             importance=float(row["importance"]),
+            event_kind=str(row["event_kind"]) if "event_kind" in keys else "task",
+            source_turns=int(row["source_turns"]) if "source_turns" in keys else 1,
+            confidence=float(row["confidence"]) if "confidence" in keys else 0.8,
             decisions=json.loads(row["decisions_json"]),
             fact_claims=[FactClaim.from_dict(c) for c in json.loads(row["fact_claims_json"])],
             entities=json.loads(row["entities_json"]),

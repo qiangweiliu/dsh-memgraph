@@ -61,6 +61,13 @@ class RRFFusionEngine:
                 continue
             if node.node_type == NodeType.WORKSPACE:
                 continue
+            # Never surface empty Day placeholder nodes with 0 substantive events
+            if node.node_type == NodeType.DAY and int(node.properties.get("event_count", 0)) == 0:
+                continue
+            # Hard temporal window constraint: when the user asks for specific day(s),
+            # never leak out-of-window events or undated nodes into the results.
+            if day_set and node.day not in day_set:
+                continue
             # Double-enforce strict local scope boundary if allowed_project_id is set
             if allowed_project_id is not None:
                 if node.node_type == NodeType.EVENT and node.project_id and node.project_id != allowed_project_id:
@@ -108,6 +115,9 @@ class RRFFusionEngine:
                     score=final_score,
                     scope_used=scope_used,
                     day=node.day,
+                    event_kind=str(node.properties.get("event_kind")) if node.properties.get("event_kind") else None,
+                    source_turns=int(node.properties["source_turns"]) if "source_turns" in node.properties else None,
+                    confidence=float(node.properties["confidence"]) if "confidence" in node.properties else None,
                     arm_ranks=dict(arm_ranks[nid]),
                     related_paths=node.related_paths_list,
                     related_nodes=related_nodes,
