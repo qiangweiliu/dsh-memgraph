@@ -1,8 +1,9 @@
-"""L5B: Lightweight local HTTP Daemon so multiple dsh sessions share one watcher & graph."""
+"""L5B: Lightweight local HTTP Daemon with real-time SSE telemetry & embedded Flow UI (/ui)."""
 
 from __future__ import annotations
 
 import json
+import queue
 import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,10 +11,23 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from dsh_memgraph.app.plugin import DshMemGraphPlugin
+from dsh_memgraph.transport.flow_ui import render_flow_ui_html
+
+
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        import sys
+
+        exc_type = sys.exc_info()[0]
+        if exc_type and issubclass(exc_type, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError)):
+            return
+        super().handle_error(request, client_address)
 
 
 class LocalHTTPDaemon:
-    """Thin localhost JSON HTTP server delegating directly to DshMemGraphPlugin."""
+    """Thin localhost HTTP server exposing JSON APIs, real-time SSE /events, and interactive /ui."""
 
     def __init__(
         self,
@@ -26,6 +40,7 @@ class LocalHTTPDaemon:
         self.port = port if port is not None else plugin.config.daemon.port
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
 
     @property
     def address(self) -> tuple[str, int]:
@@ -36,15 +51,32 @@ class LocalHTTPDaemon:
 
     def start(self, background: bool = False) -> tuple[str, int]:
         plugin = self.plugin
+        stop_event = self._stop_event
+        stop_event.clear()
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
+            def _send_cors_headers(self) -> None:
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
             def _send_json(self, status: int, payload: Any) -> None:
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 self.send_response(status)
+                self._send_cors_headers()
                 self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _send_html(self, status: int, html: str) -> None:
+                body = html.encode("utf-8")
+                self.send_response(status)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -56,12 +88,31 @@ class LocalHTTPDaemon:
                 raw = self.rfile.read(length).decode("utf-8")
                 return json.loads(raw) if raw.strip() else {}
 
+            def do_OPTIONS(self) -> None:  # noqa: N802
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self._send_cors_headers()
+                self.end_headers()
+
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
                 qs = parse_qs(parsed.query)
                 try:
-                    if parsed.path == "/health":
+                    if parsed.path in {"/", "/ui"}:
+                        self._send_html(HTTPStatus.OK, render_flow_ui_html())
+                    elif parsed.path == "/health":
                         self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.2.0"})
+                    elif parsed.path == "/status":
+                        self._send_json(HTTPStatus.OK, plugin.get_execution_status())
+                    elif parsed.path == "/traces":
+                        run_id = qs.get("run_id", [None])[0]
+                        if run_id:
+                            run = plugin.get_execution_run(run_id)
+                            self._send_json(HTTPStatus.OK, run if run else {"found": False, "run_id": run_id})
+                        else:
+                            limit = int(qs.get("limit", ["30"])[0])
+                            self._send_json(HTTPStatus.OK, {"runs": plugin.list_execution_runs(limit=limit)})
+                    elif parsed.path == "/events":
+                        self._stream_sse()
                     elif parsed.path == "/stats":
                         self._send_json(HTTPStatus.OK, plugin.get_stats())
                     elif parsed.path == "/days":
@@ -83,14 +134,47 @@ class LocalHTTPDaemon:
                 except Exception as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
+            def _stream_sse(self) -> None:
+                hub = plugin.container.trace_hub
+                sub_q = hub.subscribe()
+                self.send_response(HTTPStatus.OK)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                try:
+                    initial = {"event": "snapshot", "runs": hub.list_runs(limit=25), "status": hub.get_status()}
+                    self.wfile.write(f"data: {json.dumps(initial, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    while not stop_event.is_set():
+                        try:
+                            msg = sub_q.get(timeout=2.0)
+                            self.wfile.write(f"data: {json.dumps(msg, ensure_ascii=False)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                        except queue.Empty:
+                            self.wfile.write(b": heartbeat\n\n")
+                            self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                finally:
+                    hub.unsubscribe(sub_q)
+
             def do_POST(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
                 try:
                     body = self._read_json()
+                    step_delay_ms = int(body.get("step_delay_ms", 0))
                     if parsed.path == "/sync":
-                        self._send_json(HTTPStatus.OK, plugin.sync(force=bool(body.get("force", False))))
+                        self._send_json(
+                            HTTPStatus.OK,
+                            plugin.sync(force=bool(body.get("force", False)), step_delay_ms=step_delay_ms),
+                        )
                     elif parsed.path == "/consolidate":
-                        self._send_json(HTTPStatus.OK, plugin.consolidate().to_dict())
+                        self._send_json(
+                            HTTPStatus.OK,
+                            plugin.consolidate(step_delay_ms=step_delay_ms).to_dict(),
+                        )
                     elif parsed.path == "/query":
                         res = plugin.query(
                             query=str(body["query"]),
@@ -101,6 +185,7 @@ class LocalHTTPDaemon:
                             hydrate=bool(body.get("hydrate", False)),
                             top_k=int(body.get("top_k", 8)),
                             force_strategy=body.get("force_strategy"),
+                            step_delay_ms=step_delay_ms,
                         )
                         self._send_json(HTTPStatus.OK, res.to_dict())
                     else:
@@ -110,7 +195,7 @@ class LocalHTTPDaemon:
                 except Exception as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
-        self._server = ThreadingHTTPServer((self.host, self.port), _Handler)
+        self._server = _QuietThreadingHTTPServer((self.host, self.port), _Handler)
         if background:
             self._thread = threading.Thread(
                 target=self._server.serve_forever,
@@ -123,6 +208,7 @@ class LocalHTTPDaemon:
         return self.address
 
     def stop(self) -> None:
+        self._stop_event.set()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()

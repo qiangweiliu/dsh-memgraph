@@ -15,6 +15,10 @@ from dsh_memgraph.domain.events import (
     DirectoryChangeKind,
     DirectoryDelta,
     DirectoryDeltaItem,
+    ExecutionRunSnapshot,
+    ExecutionStageSnapshot,
+    PipelineKind,
+    StageState,
     SummarizationDelta,
 )
 from dsh_memgraph.domain.exceptions import (
@@ -53,10 +57,12 @@ from dsh_memgraph.domain.ports import (
     DayExtractorPort,
     DirectoryStorePort,
     EmbeddingPort,
+    ExecutionObserverPort,
     FSWatcherPort,
     GraphScopePort,
     GraphStorePort,
     LLMPort,
+    NullExecutionObserver,
     RawMemoryPort,
     SearchHit,
     SearchIndexPort,

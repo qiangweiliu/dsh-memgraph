@@ -17,6 +17,7 @@ from dsh_memgraph.adapters.storage.sqlite_summary import SQLiteSummaryAdapter
 from dsh_memgraph.adapters.watcher.watchdog_adapter import WatchdogWatcherAdapter
 from dsh_memgraph.domain.config import MemGraphConfig
 from dsh_memgraph.app.event_bus import EventBus
+from dsh_memgraph.app.telemetry import ExecutionTraceHub
 from dsh_memgraph.domain.events import DirectoryDelta, SummarizationDelta
 from dsh_memgraph.domain.ports import (
     DayExtractorPort,
@@ -42,6 +43,7 @@ from dsh_memgraph.retrieval.service import RetrievalService
 class AppContainer:
     config: MemGraphConfig
     event_bus: EventBus
+    trace_hub: ExecutionTraceHub
     sqlite_bundle: SQLiteBundle | None
     raw_memory: RawMemoryPort
     summary_store: SummaryStorePort
@@ -100,6 +102,7 @@ def build_container(
     )
 
     bus = EventBus()
+    trace_hub = ExecutionTraceHub()
 
     delta_builder = OnlineDeltaGraphBuilder(
         graph_store=resolved_graph,
@@ -117,6 +120,7 @@ def build_container(
         search_index=resolved_search,
         llm=resolved_llm,
         embedding_port=resolved_embedding,
+        observer=trace_hub,
     )
 
     # Wire L1 -> EventBus -> L2A (incremental write channel)
@@ -147,11 +151,13 @@ def build_container(
         raw_memory=resolved_raw,
         llm=resolved_llm,
         embedding_port=resolved_embedding,
+        observer=trace_hub,
     )
 
     return AppContainer(
         config=config,
         event_bus=bus,
+        trace_hub=trace_hub,
         sqlite_bundle=bundle,
         raw_memory=resolved_raw,
         summary_store=resolved_summary,

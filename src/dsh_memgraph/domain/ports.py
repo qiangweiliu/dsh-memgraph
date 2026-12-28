@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from dsh_memgraph.domain.events import DirectoryDeltaItem
+from dsh_memgraph.domain.events import DirectoryDeltaItem, PipelineKind, StageState
 from dsh_memgraph.domain.models import (
     AnchorResolution,
     CommunitySummary,
@@ -324,3 +324,75 @@ class DayExtractorPort(ABC):
     @abstractmethod
     def extract_day(self, day: str, records: list[RawMemoryRecord]) -> DaySummary:
         ...
+
+
+class ExecutionObserverPort(ABC):
+    """Read-only telemetry sink allowing L1/L2/L4 to emit live stage progress without coupling to UI."""
+
+    @abstractmethod
+    def start_run(
+        self,
+        pipeline: PipelineKind,
+        title: str,
+        stage_defs: list[tuple[str, str, str]],
+        step_delay_ms: int = 0,
+    ) -> str:
+        """Start a tracked run with ordered (stage_id, layer, label) definitions and return run_id."""
+
+    @abstractmethod
+    def active_run_id(self, pipeline: PipelineKind | None = None) -> str | None:
+        """Return the current thread's active run_id (optionally filtered by pipeline)."""
+
+    @abstractmethod
+    def update_stage(
+        self,
+        run_id: str | None,
+        stage_id: str,
+        state: StageState,
+        summary: str = "",
+        metrics: dict[str, Any] | None = None,
+    ) -> None:
+        """Update one stage's live state and emit a real-time progress event."""
+
+    @abstractmethod
+    def finish_run(
+        self,
+        run_id: str,
+        status: str = "done",
+        result_summary: dict[str, Any] | None = None,
+    ) -> None:
+        """Finalize a run snapshot and broadcast completion."""
+
+
+class NullExecutionObserver(ExecutionObserverPort):
+    """Zero-overhead default observer used when live UI telemetry is not attached."""
+
+    def start_run(
+        self,
+        pipeline: PipelineKind,
+        title: str,
+        stage_defs: list[tuple[str, str, str]],
+        step_delay_ms: int = 0,
+    ) -> str:
+        return ""
+
+    def active_run_id(self, pipeline: PipelineKind | None = None) -> str | None:
+        return None
+
+    def update_stage(
+        self,
+        run_id: str | None,
+        stage_id: str,
+        state: StageState,
+        summary: str = "",
+        metrics: dict[str, Any] | None = None,
+    ) -> None:
+        return None
+
+    def finish_run(
+        self,
+        run_id: str,
+        status: str = "done",
+        result_summary: dict[str, Any] | None = None,
+    ) -> None:
+        return None

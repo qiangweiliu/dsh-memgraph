@@ -49,4 +49,11 @@ dsh-memgraph mcp
 dsh-memgraph serve --host 127.0.0.1 --port 18765
 ```
 
+### 实时执行流程 UI 与 DSH 侧边栏按钮
+
+启动本地 Daemon（`dsh-memgraph serve`）后，直接打开浏览器访问 **`http://127.0.0.1:18765/ui`**，或将 [integrations/dsh-sidebar-ui](integrations/dsh-sidebar-ui/README.md) 挂载到 DSH 左侧边栏：
+
+- 点击 DSH 左侧边栏 **「记忆图谱流程」** 按钮弹出实时执行流程图（默认悬浮 Modal，一键切换停靠到 DSH 右侧栏）。
+- 通过 SSE（`GET /events`）实时高亮展示 **Query 裁决流 / Sync 构图流 / Consolidate 治理流** 当前执行到的节点、耗时、局部→全局升级路径与结构化指标，并内置交互式调试操作台与历史回放。
+
 详细架构与每层功能界限请查阅 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。

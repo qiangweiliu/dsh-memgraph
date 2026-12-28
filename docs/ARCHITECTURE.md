@@ -118,5 +118,10 @@ flowchart TB
 
 1. **MCP 客户端桥接（`@deepseek-ai/dsh-mcp-client`）**：直接挂载 `dsh-memgraph mcp`（stdio），自动暴露 `memory_query`、`memory_detail`、`memory_sync`、`memory_consolidate`、`memory_days`、`memory_graph_stats`。
 2. **外部生命周期 Hook（`@deepseek-ai/dsh-hook-protocol` / `dsh-hooks-plugin`）**：在 `UserPromptSubmit` 调用 `dsh-memgraph serve` 的 `POST /query` 自动注入局部/全局记忆，在 `SessionEnd` 调用 `POST /sync`。
-3. **原生 Cordis 桥接插件（推荐长期形态）**：通过约 100 行的薄 TypeScript Cordis 插件挂接 `agent/pre-step`、`ctx.systemPrompt.section()`、`ctx.tools.register()`、`session/event` 与 `cordis.patch.yml`，转发至本地 Python HTTP Daemon。
+3. **原生 Cordis 桥接插件（推荐长期形态）**：通过薄 TypeScript Cordis 插件挂接 `agent/pre-step`、`ctx.systemPrompt.section()`、`ctx.tools.register()`、`session/event` 与 `cordis.patch.yml`，转发至本地 Python HTTP Daemon。
 4. **`$DSH_HOME` 只读数据源**：直接将 `$DSH_HOME/sessions/` 或 `$DSH_HOME/memory/` 配置为 L1A 的只读 `raw_memory_dir`。
+5. **侧边栏实时执行流程 UI 插件（`integrations/dsh-sidebar-ui/`）**：
+   - 在 L0 `domain/ports.py` 新增只读观测端口 `ExecutionObserverPort`（L1/L2/L4 零 UI/HTTP 耦合，仍 100% 通过 AST 边界守卫）。
+   - L5A `app/telemetry.py`（`ExecutionTraceHub`）以线程安全环形缓冲 + SSE 广播（`GET /events`）实时追踪 `Query`、`Sync`、`Consolidate` 三条链路每个节点的执行状态（`idle / running / done / escalated / skipped / error`）与耗时。
+   - L5B `transport/flow_ui.py` 在 `GET /ui` 提供零外部 CDN 依赖的交互式 SVG 执行流程图与内置调试操作台。
+   - DSH 客户端插件 `@dsh-memgraph/dsh-sidebar-ui` 在左侧栏 `sidebar.panellist.actions` 注册带实时状态徽章的按钮，点击默认弹出悬浮 Modal，并支持一键切换停靠到 DSH 右侧栏（`ctx.sidebarRight.openTab`）。

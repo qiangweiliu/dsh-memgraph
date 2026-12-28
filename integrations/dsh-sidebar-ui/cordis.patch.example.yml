@@ -1,0 +1,26 @@
+# 示例：将此片段合并到 $DSH_HOME/profiles/<your-profile>/cordis.patch.yml
+# 1. 先启动本地 Python Daemon: dsh-memgraph serve --host 127.0.0.1 --port 18765
+# 2. 在 DSH profile 中挂载 MCP 工具 + 侧边栏执行流程 UI 插件
+
+- insert:
+  # MCP 客户端桥接（Pull 主动查询 + 原文溯源）
+  - id: dsh-memgraph-mcp
+    name: '@deepseek-ai/dsh-mcp-client'
+    config:
+      servers:
+        memgraph:
+          transport: stdio
+          command: dsh-memgraph
+          args:
+            - --config
+            - dsh-memgraph.config.json
+            - mcp
+
+  # 左侧边栏按钮 + 实时执行流程 UI（点击弹窗，支持一键停靠右侧栏）
+  - id: dsh-memgraph-sidebar-ui
+    name: '@dsh-memgraph/dsh-sidebar-ui'
+    config:
+      daemonUrl: 'http://127.0.0.1:18765'
+      label: '记忆图谱流程'
+      defaultMode: 'modal' # 可选 'modal' 或 'dock'
+      sidebarSlot: 'sidebar.panellist.actions'

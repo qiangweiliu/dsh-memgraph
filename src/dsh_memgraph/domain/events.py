@@ -66,3 +66,72 @@ class ConsolidationReport:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+class PipelineKind(str, Enum):
+    QUERY = "query"
+    SYNC = "sync"
+    CONSOLIDATE = "consolidate"
+
+
+class StageState(str, Enum):
+    IDLE = "idle"
+    RUNNING = "running"
+    DONE = "done"
+    ESCALATED = "escalated"
+    SKIPPED = "skipped"
+    ERROR = "error"
+
+
+@dataclass
+class ExecutionStageSnapshot:
+    """Observable state of a single node in a pipeline execution flow diagram."""
+
+    stage_id: str
+    layer: str
+    label: str
+    state: StageState = StageState.IDLE
+    started_at: str | None = None
+    ended_at: str | None = None
+    duration_ms: float | None = None
+    summary: str = ""
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["state"] = self.state.value
+        return data
+
+
+@dataclass
+class ExecutionRunSnapshot:
+    """Complete live or historical snapshot of one plugin execution run."""
+
+    run_id: str
+    pipeline: PipelineKind
+    title: str
+    status: str = "running"         # "running" | "done" | "error"
+    current_stage_id: str | None = None
+    started_at: str = ""
+    ended_at: str | None = None
+    duration_ms: float | None = None
+    stages: dict[str, ExecutionStageSnapshot] = field(default_factory=dict)
+    stage_order: list[str] = field(default_factory=list)
+    timeline: list[dict[str, Any]] = field(default_factory=list)
+    result_summary: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "pipeline": self.pipeline.value,
+            "title": self.title,
+            "status": self.status,
+            "current_stage_id": self.current_stage_id,
+            "started_at": self.started_at,
+            "ended_at": self.ended_at,
+            "duration_ms": self.duration_ms,
+            "stage_order": list(self.stage_order),
+            "stages": {k: v.to_dict() for k, v in self.stages.items()},
+            "timeline": list(self.timeline),
+            "result_summary": dict(self.result_summary),
+        }
