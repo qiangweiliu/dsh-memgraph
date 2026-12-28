@@ -111,7 +111,9 @@ def render_flow_ui_html() -> str:
 
   .main { display: grid; grid-template-columns: 1fr 330px; flex: 1; min-height: 0; }
   @media (max-width: 900px) {
-    .main { grid-template-columns: 1fr; grid-template-rows: 1fr auto; }
+    .main { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) minmax(0, 42vh); }
+    .primary-col { border-right: none; border-bottom: 1px solid var(--hairline); }
+    .side { min-height: 0; overflow: hidden; }
   }
 
   /* Left Primary Column */

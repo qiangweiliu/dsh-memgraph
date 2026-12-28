@@ -1,0 +1,5 @@
+# dsh bundle patch: automatically mounts dsh-memgraph (server daemon bridge + agent tools + sidebar flow UI)
+- insert:
+    - id: dsh-memgraph
+      name: '@dsh-memgraph/dsh-sidebar-ui'
+      config: {}

@@ -1,31 +1,42 @@
 {
   "name": "@dsh-memgraph/dsh-sidebar-ui",
   "version": "0.2.0",
-  "description": "DeepSeek Harness (dsh) sidebar button and real-time execution flow UI plugin for dsh-memgraph.",
+  "description": "DeepSeek Harness (dsh) global memory knowledge-graph plugin: native memory tools + real-time execution flow sidebar UI",
   "type": "module",
-  "main": "dist/index.js",
-  "types": "dist/index.d.ts",
+  "main": "./lib/index.js",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "default": "./lib/index.js"
+    },
+    "./client": "./client/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "client",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.0.0-rc <5"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
     }
   },
-  "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
-  },
-  "keywords": [
-    "dsh",
-    "dsh-plugin",
-    "deepseek-harness",
-    "cordis",
-    "memory",
-    "knowledge-graph",
-    "sidebar"
-  ],
-  "license": "MIT",
-  "devDependencies": {
-    "typescript": "^5.6.0"
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-ui-slots"
+      ],
+      "immediately": true
+    }
   }
 }
