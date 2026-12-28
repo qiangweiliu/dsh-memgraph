@@ -113,6 +113,7 @@ def build_container(
             cache_write_tokens=int(u.get("cache_write_tokens", 0)),
             total_tokens=int(u.get("total_tokens", 0)),
             model=u.get("model"),
+            session_id=u.get("session_id"),
         ),
     )
     resolved_embedding = embedding or OpenAICompatEmbeddingAdapter(config.embedding)

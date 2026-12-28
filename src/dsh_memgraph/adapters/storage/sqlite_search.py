@@ -15,24 +15,49 @@ from dsh_memgraph.domain.ports import SearchHit, SearchIndexPort
 EN_TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
 CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 
+# High-frequency Chinese/English filler tokens that waste the 24-token FTS5 query budget
+CJK_FILLER_BIGRAMS = {
+    "一下", "什么", "怎么", "哪些", "这个", "那个", "当前", "现在", "目前", "之前",
+    "可以", "需要", "应该", "没有", "不是", "还是", "或者", "因为", "所以", "如果",
+    "已经", "就是", "我们", "你们", "他们", "进行", "通过", "使用", "一个", "这里",
+    "那里", "关于", "请问", "帮我", "帮忙", "查看", "看看", "一下", "做过", "做了",
+}
+EN_FILLER_TOKENS = {
+    "the", "and", "for", "with", "that", "this", "from", "have", "what", "which",
+    "how", "can", "are", "was", "were", "you", "your", "our", "about", "into",
+}
 
-def segment_for_fts(text: str) -> list[str]:
-    """Produce FTS5-friendly multilingual tokens (ASCII identifiers + CJK bigrams/unigrams)."""
+
+def segment_for_fts(text: str, *, for_query: bool = False) -> list[str]:
+    """Produce FTS5-friendly multilingual tokens (prioritizing identifiers & substantive CJK bigrams)."""
     low = text.lower()
-    tokens: list[str] = []
+    en_tokens: list[str] = []
+    cjk_tokens: list[str] = []
     for m in EN_TOKEN_RE.findall(low):
         if len(m) >= 2:
-            tokens.append(m)
+            if not (for_query and m in EN_FILLER_TOKENS):
+                en_tokens.append(m)
             if "_" in m:
-                tokens.extend(part for part in m.split("_") if len(part) >= 2)
+                for part in m.split("_"):
+                    if len(part) >= 2 and not (for_query and part in EN_FILLER_TOKENS):
+                        en_tokens.append(part)
     for run in CJK_RUN_RE.findall(low):
         if len(run) <= 2:
-            tokens.append(run)
+            if not (for_query and run in CJK_FILLER_BIGRAMS):
+                cjk_tokens.append(run)
         else:
             for i in range(len(run) - 1):
-                tokens.append(run[i : i + 2])
-            if len(run) <= 6:
-                tokens.append(run)
+                bg = run[i : i + 2]
+                if for_query and bg in CJK_FILLER_BIGRAMS:
+                    continue
+                cjk_tokens.append(bg)
+            if len(run) <= 6 and not (for_query and run in CJK_FILLER_BIGRAMS):
+                cjk_tokens.append(run)
+    # Prioritize specific ASCII/code identifiers first, then substantive CJK bigrams
+    tokens = en_tokens + cjk_tokens
+    if for_query and not tokens:
+        # Fallback to unfiltered tokens if the entire query consisted of common words
+        return segment_for_fts(text, for_query=False)
     return tokens
 
 
@@ -106,7 +131,7 @@ class SQLiteSearchIndexAdapter(SearchIndexPort):
         project_id: str | None = None,
         days: list[str] | None = None,
     ) -> list[SearchHit]:
-        q_tokens = list(dict.fromkeys(segment_for_fts(query)))
+        q_tokens = list(dict.fromkeys(segment_for_fts(query, for_query=True)))
         if not q_tokens and not days:
             return []
 

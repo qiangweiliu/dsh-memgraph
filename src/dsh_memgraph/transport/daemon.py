@@ -148,6 +148,8 @@ class LocalHTTPDaemon:
                         self._send_json(HTTPStatus.OK, plugin.get_token_usage())
                     elif parsed.path == "/projects":
                         self._send_json(HTTPStatus.OK, {"projects": plugin.list_projects()})
+                    elif parsed.path == "/preferences":
+                        self._send_json(HTTPStatus.OK, {"preferences": plugin.list_preferences()})
                     elif parsed.path == "/status":
                         self._send_json(HTTPStatus.OK, plugin.get_execution_status(session_id=session_id))
                     elif parsed.path == "/traces":
@@ -282,6 +284,9 @@ class LocalHTTPDaemon:
                         self._send_json(HTTPStatus.OK, res)
                     elif parsed.path == "/token-usage/reset":
                         self._send_json(HTTPStatus.OK, plugin.reset_token_usage())
+                    elif parsed.path == "/watch-roots/register":
+                        res = plugin.register_watch_root(str(body.get("path") or ""))
+                        self._send_json(HTTPStatus.OK, res)
                     elif parsed.path == "/query":
                         res = plugin.query(
                             query=str(body["query"]),

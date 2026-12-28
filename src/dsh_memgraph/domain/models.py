@@ -487,6 +487,7 @@ class RetrievalHit:
     source_turns: int | None = None
     confidence: float | None = None
     arm_ranks: dict[str, int] = field(default_factory=dict)
+    decisions: list[str] = field(default_factory=list)
     related_paths: list[str] = field(default_factory=list)
     related_nodes: list[dict[str, Any]] = field(default_factory=list)
     provenance: list[ProvenancePointer] = field(default_factory=list)

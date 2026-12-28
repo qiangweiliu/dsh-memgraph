@@ -9,7 +9,12 @@ from typing import Any, Callable
 
 from dsh_memgraph.domain.config import EmbeddingConfig, LLMConfig
 from dsh_memgraph.domain.exceptions import PortAdapterError
-from dsh_memgraph.domain.ports import EmbeddingPort, LLMPort, get_current_llm_layer
+from dsh_memgraph.domain.ports import (
+    EmbeddingPort,
+    LLMPort,
+    get_current_llm_layer,
+    get_current_llm_session,
+)
 
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
@@ -55,6 +60,7 @@ class OpenAICompatLLMAdapter(LLMPort):
         if not self.is_available():
             raise PortAdapterError("LLM adapter is disabled or missing API key.")
         layer = get_current_llm_layer()
+        session_id = get_current_llm_session()
         body = json.dumps(
             {
                 "model": self.config.resolved_model(),
@@ -67,14 +73,17 @@ class OpenAICompatLLMAdapter(LLMPort):
                 ],
             }
         ).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.config.resolved_api_key()}",
+            "X-Memgraph-Layer": layer,
+        }
+        if session_id:
+            headers["X-DSH-Session-Id"] = session_id
         req = urllib.request.Request(
             self.config.resolved_api_base().rstrip("/") + "/chat/completions",
             data=body,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.config.resolved_api_key()}",
-                "X-Memgraph-Layer": layer,
-            },
+            headers=headers,
             method="POST",
         )
         try:
@@ -91,6 +100,7 @@ class OpenAICompatLLMAdapter(LLMPort):
                     self._on_usage(
                         {
                             "layer": layer,
+                            "session_id": session_id,
                             "model": str(data.get("model") or self.config.resolved_model()),
                             "input_tokens": in_tok,
                             "output_tokens": out_tok,

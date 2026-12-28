@@ -11,6 +11,7 @@ from typing import Any, Callable, Iterator
 
 
 _CURRENT_LLM_LAYER: ContextVar[str] = ContextVar("dsh_memgraph_llm_layer", default="other")
+_CURRENT_LLM_SESSION: ContextVar[str | None] = ContextVar("dsh_memgraph_llm_session", default=None)
 
 
 @contextmanager
@@ -25,6 +26,20 @@ def llm_usage_layer(layer: str) -> Iterator[None]:
 
 def get_current_llm_layer() -> str:
     return _CURRENT_LLM_LAYER.get()
+
+
+@contextmanager
+def llm_usage_session(session_id: str | None) -> Iterator[None]:
+    """Propagate DSH session_id to nested LLMPort calls for per-session model routing & token attribution."""
+    token = _CURRENT_LLM_SESSION.set(session_id)
+    try:
+        yield
+    finally:
+        _CURRENT_LLM_SESSION.reset(token)
+
+
+def get_current_llm_session() -> str | None:
+    return _CURRENT_LLM_SESSION.get()
 
 from dsh_memgraph.domain.events import DirectoryDeltaItem, PipelineKind, StageState
 from dsh_memgraph.domain.models import (

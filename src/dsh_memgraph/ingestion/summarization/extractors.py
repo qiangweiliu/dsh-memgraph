@@ -494,13 +494,14 @@ class LLMExtractor(DayExtractor):
             "以及“盘点本机历史记忆”的元查询及其盘点回声。\n"
             "3. **保留负向约束与踩坑教训（Anti-Patterns）**：除了正向结论，还要明确记录失败原因、限制条件和“不能怎么做”（写入 decisions 或标记为 constraint）。\n"
             "4. **严格区分发言主体**：在 summary 中明确区分“用户诉求/已确认决定”与“助手执行/分析/待确认推测”。\n"
-            "5. **按真实主题切分与去重**：同一会话包含多个主题时拆成独立事件；重复记录合并为一条。\n"
+            "5. **按真实主题切分与同日原地合并**：同一会话包含多个主题时拆成独立事件；若本批记录是当天已有事件（prior_open_items 中同日条目）的延续，"
+            "请在该事件上填写 \"merge_into_event_id\": \"evt:...\"，系统会将其原地合并而非重复新建碎片事件。\n"
             "6. **跨会话状态演进（ADD / UPDATE / RESOLVE）**：对照 prior_open_items，若今天修复了旧缺陷、完成了待办或推翻了旧方案，"
             "在 state_updates 中显式记录 {\"action\": \"resolve\"|\"supersede\"|\"update\", \"target_event_id\": str, "
             "\"subject\": str, \"predicate\": str, \"obj\": str, \"note\": str}。\n"
             "7. **严格绑定溯源**：每条事件必须在 record_ids 中列出它所依据的原始 record_id。\n"
             "仅返回 JSON 对象：\n"
-            "{\"overview\": str, \"events\": [{\"title\": str, \"summary\": str, "
+            "{\"overview\": str, \"events\": [{\"title\": str, \"summary\": str, \"merge_into_event_id\": str|null, "
             "\"event_kind\": \"task\"|\"decision\"|\"discussion\"|\"preference\"|\"constraint\", "
             "\"importance\": float, \"decisions\": [str], \"entities\": [str], \"related_paths\": [str], "
             "\"fact_claims\": [{\"subject\": str, \"predicate\": str, \"obj\": str}], "
@@ -511,6 +512,11 @@ class LLMExtractor(DayExtractor):
 
         all_events: list[MemoryEvent] = []
         overviews: list[str] = []
+        same_day_prior_ids = {
+            str(item.get("event_id"))
+            for item in self._prior_context
+            if item.get("day") == day and item.get("event_id")
+        }
 
         for batch in batches:
             payload: dict[str, Any] = {
@@ -529,6 +535,11 @@ class LLMExtractor(DayExtractor):
             }
             if self._prior_context:
                 payload["prior_open_items"] = self._prior_context[:24]
+            if all_events:
+                payload["earlier_batches_today"] = [
+                    {"event_id": e.event_id, "title": e.title, "summary": e.summary[:160]}
+                    for e in all_events[-6:]
+                ]
             with llm_usage_layer("L1A_summarization"):
                 parsed: dict[str, Any] = self.llm.complete_json(system_prompt, payload)
             ov = str(parsed.get("overview") or "").strip()
@@ -587,9 +598,16 @@ class LLMExtractor(DayExtractor):
                 kind = str(item.get("event_kind") or "task").strip().lower()
                 if kind not in {"task", "decision", "discussion", "preference", "constraint"}:
                     kind = "task"
-                idx = len(all_events) + 1
-                seed = f"{day}:{idx}:{title}:{ref_records[0].record_id}"
-                event_id = f"evt:{day}:{hashlib.sha1(seed.encode('utf-8')).hexdigest()[:10]}"
+                merge_target = str(item.get("merge_into_event_id") or "").strip()
+                if merge_target and (
+                    merge_target in same_day_prior_ids
+                    or any(e.event_id == merge_target for e in all_events)
+                ):
+                    event_id = merge_target
+                else:
+                    idx = len(all_events) + 1
+                    seed = f"{day}:{idx}:{title}:{ref_records[0].record_id}"
+                    event_id = f"evt:{day}:{hashlib.sha1(seed.encode('utf-8')).hexdigest()[:10]}"
                 all_events.append(
                     MemoryEvent(
                         event_id=event_id,

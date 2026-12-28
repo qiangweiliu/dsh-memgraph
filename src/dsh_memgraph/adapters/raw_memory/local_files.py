@@ -286,7 +286,38 @@ class LocalFileMemoryAdapter(RawMemoryPort):
                         )
                     continue
 
-                # Ignore non-semantic DSH v4 telemetry frames (step/start, llm/retry, tool/result blobs, etc.)
+                if ev_type == "tool/result":
+                    # Capture compact objective execution evidence (Observation) to prevent Grounding-vs-Reasoning collapse
+                    data = obj.get("data") or {}
+                    tool_name = str(data.get("name") or data.get("toolName") or "").strip()
+                    if tool_name and not tool_name.startswith("memory_"):
+                        is_err = bool(data.get("isError") or data.get("error"))
+                        raw_out = _extract_text_blocks(data.get("content") or data.get("result") or data.get("output"))
+                        if not raw_out and isinstance(data.get("error"), str):
+                            raw_out = data["error"]
+                        snippet = re.sub(r"\s+", " ", raw_out).strip()[:260]
+                        if snippet or is_err:
+                            status_lbl = "ERROR" if is_err else "OK"
+                            obs_text = f"[Tool Observation: {tool_name} -> {status_lbl}] {snippet}".strip()
+                            day, ts = self._extract_day_and_ts(obj.get("time"), fallback_day)
+                            records.append(
+                                RawMemoryRecord(
+                                    record_id=self._make_record_id(path, idx, obs_text),
+                                    timestamp=ts,
+                                    day=day,
+                                    content=obs_text,
+                                    source_path=str(path),
+                                    start_line=idx,
+                                    end_line=idx,
+                                    session_id=session_id,
+                                    role="tool",
+                                    cwd=session_cwd,
+                                    tags=("dsh-session", "tool", "error" if is_err else "ok"),
+                                )
+                            )
+                    continue
+
+                # Ignore non-semantic DSH v4 telemetry frames (step/start, llm/retry, etc.)
                 if "/" in ev_type or ev_type in {"session"}:
                     continue
 

@@ -119,6 +119,7 @@ class RRFFusionEngine:
                     source_turns=int(node.properties["source_turns"]) if "source_turns" in node.properties else None,
                     confidence=float(node.properties["confidence"]) if "confidence" in node.properties else None,
                     arm_ranks=dict(arm_ranks[nid]),
+                    decisions=[str(d) for d in node.properties.get("decisions", []) if str(d).strip()],
                     related_paths=node.related_paths_list,
                     related_nodes=related_nodes,
                     provenance=node.provenance_list,

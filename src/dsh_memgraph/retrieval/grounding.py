@@ -11,7 +11,10 @@ from dsh_memgraph.domain.ports import GraphScopePort, GraphStorePort
 
 EXPLICIT_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 ZH_MONTH_DAY_RE = re.compile(r"(?<!\d)(1[0-2]|0?[1-9])月(3[01]|[12]\d|0?[1-9])[日号]?")
-SHORT_MD_RE = re.compile(r"(?<!\d-)(?<!\d)(1[0-2]|0?[1-9])-(3[01]|[12]\d|0?[1-9])(?!-\d)(?!\d)")
+# Guard against false positives like "第1-3步", "3-5行", "v1-2", "1-2个"
+SHORT_MD_RE = re.compile(
+    r"(?<![第vV\d-])(?<!版本)(?<!章节)(1[0-2]|0?[1-9])-(3[01]|[12]\d|0?[1-9])(?![-\d步行列章条个次页版本])"
+)
 RECENT_DAYS_RE = re.compile(r"(?:最近|近|past\s+|last\s+)(\d{1,2})\s*(?:天|日|days?)", re.IGNORECASE)
 
 HISTORY_CUES = (
@@ -60,6 +63,16 @@ def extract_target_days(query: str, reference_day: date | None = None) -> list[s
         _add((ref - timedelta(days=1)).isoformat())
     if "前天" in query:
         _add((ref - timedelta(days=2)).isoformat())
+    if "本周" in query or "这周" in query or "this week" in low:
+        for offset in range(ref.weekday() + 1):
+            _add((ref - timedelta(days=offset)).isoformat())
+    if "上周" in query or "last week" in low:
+        last_sun = ref - timedelta(days=ref.weekday() + 1)
+        for offset in range(7):
+            _add((last_sun - timedelta(days=offset)).isoformat())
+    if "近一周" in query or "最近一周" in query or "这几天" in query:
+        for offset in range(7):
+            _add((ref - timedelta(days=offset)).isoformat())
 
     for n_str in RECENT_DAYS_RE.findall(query):
         n = max(1, min(30, int(n_str)))

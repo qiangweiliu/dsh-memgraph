@@ -242,10 +242,44 @@ class SummarizationService:
         return items
 
     def _merge_day_summary(self, existing: DaySummary, delta: DaySummary) -> DaySummary:
-        """Merge newly extracted delta events into an existing DaySummary without re-extracting old turns."""
+        """Merge newly extracted delta events into an existing DaySummary (supporting in-place event merge)."""
         by_id = {e.event_id: e for e in existing.events}
         for ev in delta.events:
-            by_id[ev.event_id] = ev
+            prev = by_id.get(ev.event_id)
+            if prev is None:
+                by_id[ev.event_id] = ev
+            else:
+                # In-place merge: preserve full provenance, decisions, entities, claims, and updated summary
+                merged_summary = prev.summary
+                if ev.summary and ev.summary not in prev.summary:
+                    merged_summary = f"{prev.summary}；{ev.summary}"[:600]
+                merged_decisions = list(dict.fromkeys([*prev.decisions, *ev.decisions]))[:8]
+                merged_entities = list(dict.fromkeys([*prev.entities, *ev.entities]))[:16]
+                merged_paths = list(dict.fromkeys([*prev.related_paths, *ev.related_paths]))[:12]
+                merged_claims = list(prev.fact_claims)
+                seen_claims = {(c.subject.lower(), c.predicate.lower(), c.obj.lower()) for c in merged_claims}
+                for c in ev.fact_claims:
+                    key = (c.subject.lower(), c.predicate.lower(), c.obj.lower())
+                    if key not in seen_claims:
+                        merged_claims.append(c)
+                        seen_claims.add(key)
+                merged_prov = list(prev.provenance)
+                for p in ev.provenance:
+                    if not any(
+                        bp.source_path == p.source_path and bp.start_line == p.start_line
+                        for bp in merged_prov
+                    ):
+                        merged_prov.append(p)
+                prev.summary = merged_summary
+                prev.decisions = merged_decisions
+                prev.entities = merged_entities
+                prev.related_paths = merged_paths
+                prev.fact_claims = merged_claims
+                prev.provenance = merged_prov
+                prev.source_turns += ev.source_turns
+                prev.importance = max(prev.importance, ev.importance)
+                if ev.occurred_at > prev.occurred_at:
+                    prev.occurred_at = ev.occurred_at
         merged_events = sorted(by_id.values(), key=lambda e: (-e.importance, e.event_id))[: self.config.max_events_per_day]
         merged_sources = sorted(set(existing.source_files) | set(delta.source_files))
         top_titles = [e.title for e in merged_events[:4]]

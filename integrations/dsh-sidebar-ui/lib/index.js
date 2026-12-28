@@ -16,7 +16,7 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 export const name = 'dsh-memgraph';
 
@@ -276,8 +276,9 @@ function formatJudgedMemoryBlock(judged) {
     items.slice(0, 6).forEach((m, idx) => {
       const meta = [m.day, m.kind, m.attribution].filter(Boolean).join(' | ');
       const prefix = meta ? `[${meta}] ` : '';
+      const idTag = m.event_id ? ` [id=${m.event_id}]` : '';
       const src = m.source ? ` (溯源: ${m.source})` : '';
-      lines.push(`${idx + 1}. ${prefix}${String(m.summary).trim()}${src}`);
+      lines.push(`${idx + 1}. ${prefix}${String(m.summary).trim()}${idTag}${src}`);
     });
   }
   if (relatedPaths.length > 0) {
@@ -382,11 +383,25 @@ const TOOL_SPECS = [
     async invoke(daemonUrl, args, exec) {
       const reqId = `dsh-tool-${randomUUID().slice(0, 8)}`;
       const sessionId = exec?.agent?.session?.id || exec?.agent?.sessionId || exec?.sessionId || undefined;
-      return callDaemonJson(daemonUrl, 'POST', '/query', {
+      const res = await callDaemonJson(daemonUrl, 'POST', '/query', {
         body: { ...args, session_id: sessionId, request_id: reqId },
         requestId: reqId,
         signal: exec?.signal,
       });
+      // Unify hygiene with auto-injection: strip misleading heuristic `confidence` and noisy keyword-only community nodes
+      if (res?.data && Array.isArray(res.data.hits)) {
+        res.data = {
+          ...res.data,
+          hits: res.data.hits
+            .filter((h) => h && !(h.node_type === 'community' && String(h.summary || '').includes('核心关键词：')))
+            .map((h) => {
+              const cleaned = { ...h };
+              delete cleaned.confidence;
+              return cleaned;
+            }),
+        };
+      }
+      return res;
     },
   },
   {
@@ -520,6 +535,8 @@ export function apply(ctx, config = {}) {
   let auxiliaryModelService = null;
   let lastObservedRoute = null;
   const sessionRoutes = new Map();
+  const turnMemoryCache = new Map();
+  const registeredCwds = new Set();
   const injectedOptions = new WeakSet();
 
   // Ephemeral localhost-only OpenAI-compatible bridge forwarding Python LLM calls to DSH session/default model
@@ -855,6 +872,8 @@ export function apply(ctx, config = {}) {
       '/token-usage/record',
       '/token-usage/reset',
       '/projects',
+      '/preferences',
+      '/watch-roots/register',
       '/status',
       '/traces',
       '/events',
@@ -1014,23 +1033,36 @@ export function apply(ctx, config = {}) {
     return Math.ceil(cjk * 0.7 + other * 0.28);
   }
 
-  async function judgeAndFormatMemory(userQuery, queryRes, daysList, projectsList, signal, sessionId, sessionRoute = null) {
+  async function judgeAndFormatMemory(userQuery, queryRes, daysList, projectsList, preferencesList, signal, sessionId, sessionRoute = null) {
     const decision = queryRes?.decision || {};
     const detectedDays = Array.isArray(decision.detected_days) ? decision.detected_days : [];
     const candidates = (Array.isArray(queryRes?.hits) ? queryRes.hits : [])
       .filter((h) => h && h.node_type !== 'community')
       .slice(0, 6)
-      .map((h) => ({
-        event_id: h.node_id || null,
-        day: h.day || null,
-        kind: KIND_LABELS[h.event_kind] || h.node_type || '记录',
-        title: String(h.title || '').slice(0, 100),
-        summary: String(h.summary || '').replace(/\s+/g, ' ').slice(0, 200),
-        related_paths: Array.isArray(h.related_paths) ? h.related_paths.slice(0, 3) : [],
-        source: Array.isArray(h.provenance) && h.provenance[0]
-          ? `${h.provenance[0].source_path}${h.provenance[0].start_line ? `:L${h.provenance[0].start_line}` : ''}`
-          : null,
-      }));
+      .map((h) => {
+        const temporalClaims = (Array.isArray(h.related_nodes) ? h.related_nodes : [])
+          .filter((rn) => rn && rn.predicate)
+          .slice(0, 4)
+          .map((rn) => ({
+            predicate: rn.predicate,
+            target: rn.label,
+            valid_at: rn.valid_at || null,
+            invalid_at: rn.invalid_at || null,
+          }));
+        return {
+          event_id: h.node_id || null,
+          day: h.day || null,
+          kind: KIND_LABELS[h.event_kind] || h.node_type || '记录',
+          title: String(h.title || '').slice(0, 100),
+          summary: String(h.summary || '').replace(/\s+/g, ' ').slice(0, 220),
+          decisions: Array.isArray(h.decisions) ? h.decisions.slice(0, 3) : undefined,
+          temporal_claims: temporalClaims.length ? temporalClaims : undefined,
+          related_paths: Array.isArray(h.related_paths) ? h.related_paths.slice(0, 3) : [],
+          source: Array.isArray(h.provenance) && h.provenance[0]
+            ? `${h.provenance[0].source_path}${h.provenance[0].start_line ? `:L${h.provenance[0].start_line}` : ''}`
+            : null,
+        };
+      });
     const dayCoverage = (Array.isArray(daysList) ? daysList : [])
       .filter((d) => Array.isArray(d.events) && d.events.length > 0)
       .slice(0, 20)
@@ -1046,27 +1078,36 @@ export function apply(ctx, config = {}) {
         summary: String(p.summary || '').slice(0, 140),
         event_count: p.event_count || 0,
       }));
+    const standingPrefs = (Array.isArray(preferencesList) ? preferencesList : [])
+      .slice(0, 12)
+      .map((p) => ({
+        event_id: p.event_id,
+        kind: KIND_LABELS[p.event_kind] || p.event_kind,
+        title: String(p.title || '').slice(0, 80),
+        summary: String(p.summary || '').slice(0, 160),
+      }));
 
-    if (candidates.length === 0 && detectedDays.length === 0 && dayCoverage.length === 0 && projectCoverage.length === 0) {
+    if (candidates.length === 0 && detectedDays.length === 0 && dayCoverage.length === 0 && projectCoverage.length === 0 && standingPrefs.length === 0) {
       return '';
     }
 
     const baseRules = [
-      '你是 dsh-memgraph 的记忆注入裁决模型。你的任务是判断“用户的本轮提问”是否真正需要参考“候选历史记忆”或“本机历史日程目录（indexed_days_overview）”。',
+      '你是 dsh-memgraph 的记忆注入裁决模型。你的任务是判断“用户的本轮提问”是否真正需要参考“候选历史记忆”、“常驻偏好/避坑约束”或“本机历史目录”。',
       '请严格遵守：',
       '1. 如果用户的问题与本机历史任务/项目无关（例如通用编程问答、闲聊），必须返回 {"inject": false}，绝不凑数！',
-      '2. 如果用户在询问宏观历史盘点（例如“在这台电脑上做过哪些工作/最近做了什么项目”），即使 candidates 为空，也必须结合 indexed_days_overview 归纳出真实做过的工作与时间范围（必要时可用 need_more 展开重点日期），绝不能返回 inject=false！',
+      '2. 如果用户在询问宏观历史盘点（例如“在这台电脑上做过哪些工作/最近做了什么项目”），即使 candidates 为空，也必须结合 indexed_days_overview 与 indexed_projects 归纳出真实做过的工作与时间范围（必要时可用 need_more 展开重点日期），绝不能返回 inject=false！',
       '3. 如果用户明确询问某个具体日期或历史事项，而候选与目录中都没有匹配记录，返回 {"inject": true, "status": "empty_for_time_window" 或 "no_relevant_hit", "note": "如实说明未查到，并简述当前记忆覆盖范围"}。',
       '4. 如果确实相关，挑选最相关的 1~6 条，去重后精炼重写：',
       '   - 禁止输出任何“置信度”数字；',
-      '   - 在 attribution 中明确标注来源主体（如“用户要求”、“技术决策”、“助手处理记录”）；',
-      '   - 优先体现最新状态演进（如旧缺陷已被后续日期修复/更新，请明确标出）；',
-      '   - 将长期偏好单独放进 preferences，普通历史放进 memories，并把涉及的项目本地目录放进 related_paths（便于主模型核查代码）。',
+      '   - 在 attribution 中明确标注来源主体（如“用户要求”、“技术决策”、“工具实测结果”、“助手处理记录”）；',
+      '   - 优先体现最新状态演进（注意检查 decisions 与 temporal_claims 中的 invalid_at，如旧缺陷已被修复或旧方案已失效请明确标出）；',
+      '   - 每条记忆尽量保留原始 event_id（便于主模型调用 memory_detail 深查原文）；',
+      '   - 将与本轮相关的长期偏好与负向避坑约束（standing_preferences_and_constraints）单独放进 preferences，普通历史放进 memories，项目目录放进 related_paths。',
     ];
 
     const stage1SystemPrompt = [
       ...baseRules,
-      '4. 【自主决定是否需要补充钻取（不限于日期）】由你自行判断现有 candidates 是否足以完整、准确地回应用户。',
+      '5. 【自主决定是否需要补充钻取（不限于日期）】由你自行判断现有 candidates 是否足以完整、准确地回应用户。',
       '   以下任意情况，你都可以先发起一次补充钻取（返回 {"need_more": true, ...}）：',
       '   - 换词/多角度补充检索（queries，最多 3 个）：例如用户措辞与历史术语不同、需追查某项目/组件/缺陷的后续修复状态或关联方案；',
       '   - 展开某条候选事件的完整摘要与原始对话切片（event_ids，最多 3 个）：例如候选摘要过短、缺少关键参数/代码路径/结论细节；',
@@ -1075,14 +1116,14 @@ export function apply(ctx, config = {}) {
       '   注意：如果当前信息已足够、或本轮根本不需要历史记忆，请直接给出最终结果，不要无谓触发 need_more。',
       '   钻取格式：{"need_more": true, "queries": [str], "event_ids": [str], "days": ["YYYY-MM-DD"], "include_invalidated": bool}',
       '否则直接返回最终 JSON：',
-      '{"inject": bool, "status": "grounded"|"empty_for_time_window"|"no_relevant_hit", "preferences": [str], "memories": [{"day": str, "kind": str, "attribution": str, "summary": str, "source": str|null}], "related_paths": [str], "note": str}',
+      '{"inject": bool, "status": "grounded"|"empty_for_time_window"|"no_relevant_hit", "preferences": [str], "memories": [{"event_id": str|null, "day": str, "kind": str, "attribution": str, "summary": str, "source": str|null}], "related_paths": [str], "note": str}',
     ].join('\n');
 
     const stage2SystemPrompt = [
       ...baseRules,
       '你已经拿到展开后的完整记录（expanded_records），请直接给出最终综合判断，禁止再返回 need_more。',
       '仅返回 JSON：',
-      '{"inject": bool, "status": "grounded"|"empty_for_time_window"|"no_relevant_hit", "preferences": [str], "memories": [{"day": str, "kind": str, "attribution": str, "summary": str, "source": str|null}], "related_paths": [str], "note": str}',
+      '{"inject": bool, "status": "grounded"|"empty_for_time_window"|"no_relevant_hit", "preferences": [str], "memories": [{"event_id": str|null, "day": str, "kind": str, "attribution": str, "summary": str, "source": str|null}], "related_paths": [str], "note": str}',
     ].join('\n');
 
     let gateError = null;
@@ -1095,6 +1136,7 @@ export function apply(ctx, config = {}) {
           candidates,
           indexed_days_overview: dayCoverage,
           indexed_projects: projectCoverage,
+          standing_preferences_and_constraints: standingPrefs,
         }),
         maxTokens: 900,
         timeoutMs: 15000,
@@ -1164,64 +1206,100 @@ export function apply(ctx, config = {}) {
         // Cancel pending idle sync while user is actively chatting
         cancelPendingBgSync();
 
+        // Auto-register newly observed workspace cwd into watch_roots (once per cwd)
+        if (cwd && !registeredCwds.has(cwd)) {
+          registeredCwds.add(cwd);
+          callDaemonJson(daemonUrl, 'POST', '/watch-roots/register', {
+            body: { path: cwd },
+            timeoutMs: 3000,
+          }).catch(() => {});
+        }
+
+        // Prompt-cache-safe per-turn key: reuse the exact immutable memory block across multi-step tool loops
+        const turnHash = createHash('sha1').update(userQuery.slice(0, 1000)).digest('hex').slice(0, 12);
+        const turnKey = `${sessionId || 'anon'}::${turnHash}`;
+
         return (async function* () {
           let stream = null;
           try {
-            const ok = await ensureDaemon();
-            if (ok && !options.signal?.aborted) {
-              const reqId = `dsh-push-${randomUUID().slice(0, 8)}`;
-              const qResp = await callDaemonJson(daemonUrl, 'POST', '/query', {
-                body: {
-                  query: userQuery.slice(0, 1000),
-                  session_id: sessionId,
-                  request_id: reqId,
-                  cwd,
-                  top_k: 8,
-                  hydrate: false,
-                },
-                requestId: reqId,
-                signal: options.signal,
-                timeoutMs: 4000,
-              });
-
-              const hasStrictDays = Array.isArray(qResp.data?.decision?.detected_days)
-                && qResp.data.decision.detected_days.length > 0;
-              const [dResp, pResp] = await Promise.all([
-                hasStrictDays
-                  ? Promise.resolve({ status: 200, data: [] })
-                  : callDaemonJson(daemonUrl, 'GET', '/days', {
-                      signal: options.signal,
-                      timeoutMs: 2500,
-                    }).catch(() => ({ status: 200, data: [] })),
-                callDaemonJson(daemonUrl, 'GET', '/projects', {
-                  signal: options.signal,
-                  timeoutMs: 2000,
-                }).catch(() => ({ status: 200, data: { projects: [] } })),
-              ]);
-
-              const memoryBlock = await judgeAndFormatMemory(
-                userQuery.slice(0, 1000),
-                qResp.data,
-                dResp.data,
-                pResp.data?.projects || [],
-                options.signal,
-                sessionId,
-                currentRoute,
-              );
-              if (memoryBlock && !options.signal?.aborted) {
-                const estTok = estimateTokensFromText(memoryBlock);
-                reportLayerTokenUsage(
-                  'L4_prompt_injection',
-                  { input_tokens: estTok, output_tokens: 0, total_tokens: estTok },
-                  'prompt-context',
-                  sessionId,
-                );
+            if (turnMemoryCache.has(turnKey)) {
+              const cachedBlock = turnMemoryCache.get(turnKey);
+              if (cachedBlock && !options.signal?.aborted) {
                 const enhanced = {
                   ...options,
-                  system: appendSystemPrompt(options.system, memoryBlock),
+                  system: appendSystemPrompt(options.system, cachedBlock),
                 };
                 injectedOptions.add(enhanced);
                 stream = llm.stream(enhanced);
+              }
+            } else {
+              const ok = await ensureDaemon();
+              if (ok && !options.signal?.aborted) {
+                const reqId = `dsh-push-${randomUUID().slice(0, 8)}`;
+                const qResp = await callDaemonJson(daemonUrl, 'POST', '/query', {
+                  body: {
+                    query: userQuery.slice(0, 1000),
+                    session_id: sessionId,
+                    request_id: reqId,
+                    cwd,
+                    top_k: 8,
+                    hydrate: false,
+                  },
+                  requestId: reqId,
+                  signal: options.signal,
+                  timeoutMs: 4000,
+                });
+
+                const hasStrictDays = Array.isArray(qResp.data?.decision?.detected_days)
+                  && qResp.data.decision.detected_days.length > 0;
+                const [dResp, pResp, prefResp] = await Promise.all([
+                  hasStrictDays
+                    ? Promise.resolve({ status: 200, data: [] })
+                    : callDaemonJson(daemonUrl, 'GET', '/days', {
+                        signal: options.signal,
+                        timeoutMs: 2500,
+                      }).catch(() => ({ status: 200, data: [] })),
+                  callDaemonJson(daemonUrl, 'GET', '/projects', {
+                    signal: options.signal,
+                    timeoutMs: 2000,
+                  }).catch(() => ({ status: 200, data: { projects: [] } })),
+                  callDaemonJson(daemonUrl, 'GET', '/preferences', {
+                    signal: options.signal,
+                    timeoutMs: 2000,
+                  }).catch(() => ({ status: 200, data: { preferences: [] } })),
+                ]);
+
+                const memoryBlock = await judgeAndFormatMemory(
+                  userQuery.slice(0, 1000),
+                  qResp.data,
+                  dResp.data,
+                  pResp.data?.projects || [],
+                  prefResp.data?.preferences || [],
+                  options.signal,
+                  sessionId,
+                  currentRoute,
+                );
+                // Cache immutable block for this user turn (preserves main-model Prompt Cache on tool continuations)
+                turnMemoryCache.set(turnKey, memoryBlock || '');
+                if (turnMemoryCache.size > 64) {
+                  const oldest = turnMemoryCache.keys().next().value;
+                  if (oldest !== undefined) turnMemoryCache.delete(oldest);
+                }
+                if (memoryBlock && !options.signal?.aborted) {
+                  const estTok = estimateTokensFromText(memoryBlock);
+                  reportLayerTokenUsage(
+                    'L4_prompt_injection',
+                    { input_tokens: estTok, output_tokens: 0, total_tokens: estTok },
+                    'prompt-context',
+                    sessionId,
+                  );
+                  const enhanced = {
+                    ...options,
+                    system: appendSystemPrompt(options.system, memoryBlock),
+                  };
+                  injectedOptions.add(enhanced);
+                  stream = llm.stream(enhanced);
+                }
               }
             }
           } catch (err) {

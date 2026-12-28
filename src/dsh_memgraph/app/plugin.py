@@ -38,6 +38,7 @@ from dsh_memgraph.domain.ports import (
     RawMemoryPort,
     SearchIndexPort,
     SummaryStorePort,
+    llm_usage_session,
 )
 
 
@@ -228,6 +229,51 @@ class DshMemGraphPlugin:
         results.sort(key=lambda x: (-int(x["event_count"]), str(x["name"]).lower()))
         return results
 
+    def list_preferences(self, limit: int = 30) -> list[dict[str, Any]]:
+        """Return all standing user preferences and anti-pattern constraints immune to time decay."""
+        items: list[dict[str, Any]] = []
+        for ev in self.container.summary_store.list_events():
+            if ev.event_kind in {"preference", "constraint"}:
+                items.append(
+                    {
+                        "event_id": ev.event_id,
+                        "day": ev.day,
+                        "event_kind": ev.event_kind,
+                        "title": ev.title,
+                        "summary": ev.summary,
+                        "decisions": ev.decisions[:4],
+                        "related_paths": ev.related_paths[:4],
+                    }
+                )
+                if len(items) >= limit:
+                    break
+        return items
+
+    def register_watch_root(self, raw_path: str) -> dict[str, Any]:
+        """Auto-register a newly observed valid workspace directory into watch_roots if not already covered."""
+        cleaned = (raw_path or "").strip()
+        if not cleaned:
+            return {"added": False, "reason": "empty_path"}
+        target = Path(cleaned).expanduser().resolve()
+        if not target.exists() or not target.is_dir():
+            return {"added": False, "reason": "not_a_directory", "path": str(target)}
+        # Never watch raw_memory_dir or plugin_data_dir
+        raw_dir = self.config.raw_memory_path
+        data_dir = self.config.plugin_data_path
+        if target == raw_dir or raw_dir in target.parents or target == data_dir or data_dir in target.parents:
+            return {"added": False, "reason": "protected_dir", "path": str(target)}
+
+        with self.container.write_lock:
+            existing_roots = [Path(r).expanduser().resolve() for r in self.config.directory.watch_roots]
+            for root in existing_roots:
+                if target == root or root in target.parents:
+                    return {"added": False, "reason": "already_covered", "covered_by": str(root)}
+            self.config.directory.watch_roots.append(str(target))
+            if self.config_path is not None:
+                self.config.save(self.config_path)
+            self.container.directory.scan_all()
+        return {"added": True, "path": str(target), "watch_roots": list(self.config.directory.watch_roots)}
+
     def __enter__(self) -> "DshMemGraphPlugin":
         return self
 
@@ -273,7 +319,7 @@ class DshMemGraphPlugin:
         """Run incremental directory reconciliation, daily summarization, and delta graph updates."""
         token = cancel_token or CancellationToken()
         token.raise_if_cancelled("s_trigger", policy="watermark_preserved")
-        with self.container.write_lock:
+        with self.container.write_lock, llm_usage_session(session_id):
             hub = self.container.trace_hub
             run_id = hub.start_run(
                 PipelineKind.SYNC,
@@ -396,7 +442,7 @@ class DshMemGraphPlugin:
     ) -> ConsolidationReport:
         token = cancel_token or CancellationToken()
         token.raise_if_cancelled("c_trigger", policy="checkpoint_paused")
-        with self.container.write_lock:
+        with self.container.write_lock, llm_usage_session(session_id):
             hub = self.container.trace_hub
             run_id = hub.start_run(
                 PipelineKind.CONSOLIDATE,
