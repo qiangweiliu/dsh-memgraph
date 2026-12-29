@@ -151,6 +151,8 @@ class SQLiteBundle:
                     is_project INTEGER NOT NULL DEFAULT 0,
                     project_root TEXT,
                     project_markers_json TEXT NOT NULL,
+                    project_summary TEXT NOT NULL DEFAULT '',
+                    sample_files_json TEXT NOT NULL DEFAULT '[]',
                     depth INTEGER NOT NULL DEFAULT 0,
                     inode TEXT,
                     exists_flag INTEGER NOT NULL DEFAULT 1,
@@ -158,6 +160,14 @@ class SQLiteBundle:
                 );
                 """
             )
+            for dir_col_ddl in (
+                "ALTER TABLE directories ADD COLUMN project_summary TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE directories ADD COLUMN sample_files_json TEXT NOT NULL DEFAULT '[]'",
+            ):
+                try:
+                    conn.execute(dir_col_ddl)
+                except sqlite3.OperationalError:
+                    pass
             conn.execute("CREATE INDEX IF NOT EXISTS idx_dir_root ON directories(root_path);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_dir_inode ON directories(inode, root_path);")
             conn.execute(

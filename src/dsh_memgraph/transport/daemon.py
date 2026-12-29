@@ -159,13 +159,20 @@ class LocalHTTPDaemon:
                             ),
                         )
                     elif parsed.path == "/health":
-                        self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.2.2"})
+                        self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.2.3"})
                     elif parsed.path == "/settings":
                         self._send_json(HTTPStatus.OK, plugin.get_settings())
                     elif parsed.path == "/token-usage":
                         self._send_json(HTTPStatus.OK, plugin.get_token_usage())
                     elif parsed.path == "/projects":
-                        self._send_json(HTTPStatus.OK, {"projects": plugin.list_projects()})
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "projects": plugin.list_projects(),
+                                "workspace_directories": plugin.list_workspace_directories(),
+                                "coverage": plugin.get_coverage_summary(),
+                            },
+                        )
                     elif parsed.path == "/preferences":
                         self._send_json(HTTPStatus.OK, {"preferences": plugin.list_preferences()})
                     elif parsed.path == "/recall-audit":
@@ -366,12 +373,18 @@ class LocalHTTPDaemon:
                                     break
                             if len(day_events) >= 32:
                                 break
+                        cov_summary = plugin.get_coverage_summary()
                         coverage = {
-                            "total_events": sum(len(d.events) for d in substantive_days),
-                            "indexed_days": len(substantive_days),
-                            "earliest_day": substantive_days[-1].day if substantive_days else None,
-                            "latest_day": substantive_days[0].day if substantive_days else None,
-                            "empty_days_filtered": empty_filtered_days[:12],
+                            "total_events": cov_summary["total_events"],
+                            "indexed_days": cov_summary["substantive_days"],
+                            "earliest_day": cov_summary["earliest_day"],
+                            "latest_day": cov_summary["latest_day"],
+                            "empty_days_filtered": cov_summary["filtered_only_days"],
+                            "projects_count": cov_summary["projects_count"],
+                            "active_directories": cov_summary["active_directories"],
+                            "workspace_files_detected": cov_summary["workspace_files_detected"],
+                            "is_cold_start": cov_summary["is_cold_start"],
+                            "coverage_warning": cov_summary["coverage_warning"],
                             "recent_recalls_count": len(plugin.list_recall_audit(limit=20)),
                         }
                         self._send_json(
@@ -381,6 +394,7 @@ class LocalHTTPDaemon:
                                 "days_overview": days_overview,
                                 "day_events": day_events,
                                 "projects": plugin.list_projects()[:12],
+                                "workspace_directories": plugin.list_workspace_directories()[:12],
                                 "preferences": plugin.list_preferences()[:12],
                                 "coverage": coverage,
                             },

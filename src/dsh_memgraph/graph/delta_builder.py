@@ -95,6 +95,7 @@ class OnlineDeltaGraphBuilder:
                     self.search_index.delete_document(possible_proj)
 
             summary_by_id = {d.dir_id: d.project_summary for d in delta.upserted if d.project_summary}
+            files_by_id = {d.dir_id: d.sample_files for d in delta.upserted if d.sample_files}
             target_dirs = all_dirs if delta.full_sync else delta.upserted
             seen_ws: set[str] = set()
 
@@ -112,10 +113,12 @@ class OnlineDeltaGraphBuilder:
                         )
                     )
 
+                dir_summary = entry.project_summary or summary_by_id.get(entry.dir_id, "")
+                sample_files = entry.sample_files or files_by_id.get(entry.dir_id, [])
+
                 if entry.is_project:
                     pid = project_node_id(entry.dir_id)
                     proj_id_by_root[entry.path] = pid
-                    proj_summary = entry.project_summary or summary_by_id.get(entry.dir_id, "")
                     proj_node = GraphNode(
                         node_id=pid,
                         node_type=NodeType.PROJECT,
@@ -126,13 +129,14 @@ class OnlineDeltaGraphBuilder:
                             "path": entry.path,
                             "dir_id": entry.dir_id,
                             "markers": entry.project_markers,
-                            "summary": proj_summary,
+                            "summary": dir_summary,
+                            "sample_files": sample_files,
                         },
                     )
                     self.graph_store.upsert_node(proj_node)
                     self._index_node(
                         proj_node,
-                        body=f"project {entry.name} {entry.path} {proj_summary} {' '.join(entry.project_markers)}",
+                        body=f"project {entry.name} {entry.path} {dir_summary} {' '.join(entry.project_markers)} {' '.join(sample_files)}",
                     )
                     self.graph_store.upsert_edge(
                         TemporalGraphEdge(
@@ -160,11 +164,16 @@ class OnlineDeltaGraphBuilder:
                         "root_path": entry.root_path,
                         "is_project": entry.is_project,
                         "project_root": entry.project_root,
+                        "summary": dir_summary,
+                        "sample_files": sample_files,
                         "depth": entry.depth,
                     },
                 )
                 self.graph_store.upsert_node(dir_node)
-                self._index_node(dir_node, body=f"directory {entry.name} {entry.path}")
+                self._index_node(
+                    dir_node,
+                    body=f"directory {entry.name} {entry.path} {dir_summary} {' '.join(sample_files)}",
+                )
 
                 # Refresh structural parent/project edges for this directory
                 self.graph_store.delete_edges_for_source(entry.dir_id, {EdgeType.BELONGS_TO})

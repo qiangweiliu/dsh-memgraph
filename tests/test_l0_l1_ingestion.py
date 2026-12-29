@@ -123,6 +123,78 @@ class TestL0AndL1Ingestion(unittest.TestCase):
                     time.sleep(0.05)
                 self.assertIsNotNone(found_node, "Live created directory should propagate to L2 graph via EventBus")
 
+    def test_lightweight_project_sample_files_and_cold_start_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "default-workspace"
+            ws.mkdir()
+            # Loose workspace scripts (no package.json / .git)
+            (ws / "read-dsh-session.mjs").write_text("// decode zstd\n", encoding="utf-8")
+            (ws / "probe-auth.mjs").write_text("// probe api\n", encoding="utf-8")
+            (ws / ".dsh-tmp").mkdir()
+            (ws / ".dsh-tmp" / "scratch.tmp").write_text("temp\n", encoding="utf-8")
+
+            # Non-standard standalone C++ project (README.md + .cpp, no .git / CMakeLists.txt)
+            ime = ws / "ImeHint"
+            (ime / "test").mkdir(parents=True)
+            (ime / "README.md").write_text("# ImeHint\nWindows IME status indicator in C++.\n", encoding="utf-8")
+            (ime / "ImeHint.cpp").write_text("int main(){return 0;}\n", encoding="utf-8")
+            (ime / "test" / "Shot.cpp").write_text("int main(){return 0;}\n", encoding="utf-8")
+
+            raw = root / "raw"
+            raw.mkdir()
+            # Only a meta/test record so write gate filters it out -> cold-start 0 substantive events
+            (raw / "2026-12-29.jsonl").write_text(
+                json.dumps(
+                    {
+                        "id": "m1",
+                        "timestamp": "2026-12-29T15:00:00",
+                        "content": "当前电脑上做过什么",
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            cfg = MemGraphConfig(
+                raw_memory_dir=str(raw),
+                plugin_data_dir=str(root / "derived"),
+                directory=DirectoryConfig(watch_roots=[str(ws)]),
+            )
+            with DshMemGraphPlugin(cfg) as plugin:
+                rep = plugin.sync()
+                self.assertEqual(rep["directory"]["projects_detected"], 1)
+
+                # .dsh-tmp must be excluded
+                tracked_names = {d.name for d in plugin.container.directory_store.list_directories()}
+                self.assertNotIn(".dsh-tmp", tracked_names)
+
+                # ImeHint detected via readme+code with summary & sample_files
+                projects = plugin.list_projects()
+                self.assertEqual(len(projects), 1)
+                self.assertEqual(projects[0]["name"], "ImeHint")
+                self.assertIn("readme+code", projects[0]["markers"])
+                self.assertIn("Windows IME status indicator", projects[0]["summary"])
+                self.assertIn("ImeHint.cpp", projects[0]["sample_files"])
+
+                # Loose scripts under default-workspace surfaced in workspace_directories
+                ws_dirs = plugin.list_workspace_directories()
+                root_entry = next((d for d in ws_dirs if d["name"] == "default-workspace"), None)
+                self.assertIsNotNone(root_entry)
+                assert root_entry is not None
+                self.assertIn("read-dsh-session.mjs", root_entry["sample_files"])
+                self.assertIn("probe-auth.mjs", root_entry["sample_files"])
+
+                # Cold-start coverage summary emits explicit non-empty warning
+                cov = plugin.get_coverage_summary()
+                self.assertTrue(cov["is_cold_start"])
+                self.assertEqual(cov["total_events"], 0)
+                self.assertEqual(cov["projects_count"], 1)
+                self.assertGreaterEqual(cov["workspace_files_detected"], 4)
+                self.assertTrue(cov["coverage_warning"])
+                self.assertIn("workspace_directories", cov["coverage_warning"])
+
 
 if __name__ == "__main__":
     unittest.main()

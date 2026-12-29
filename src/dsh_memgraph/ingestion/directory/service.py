@@ -19,6 +19,7 @@ from dsh_memgraph.domain.models import DirectoryNode
 from dsh_memgraph.domain.ports import DirectoryStorePort, FSWatcherPort
 from dsh_memgraph.ingestion.directory.coalescer import DirectoryEventCoalescer
 from dsh_memgraph.ingestion.directory.matcher import (
+    collect_notable_files,
     detect_project_markers,
     get_dir_inode,
     load_local_ignore_patterns,
@@ -246,15 +247,23 @@ class DirectoryService:
             ]
             active_paths.add(current_str)
 
-            markers = detect_project_markers(current, self.config.project_markers)
+            parent_project = self._find_nearest_project_root(current, root_resolved, project_roots)
+            markers = detect_project_markers(
+                current,
+                self.config.project_markers,
+                allow_lightweight_heuristic=(parent_project is None),
+            )
             is_project = bool(markers)
+            sample_files = collect_notable_files(current, cur_patterns, limit=16)
             proj_summary = ""
             if is_project:
                 project_roots[current_str] = current_str
                 projects_detected += 1
-                proj_summary = self._extract_project_summary(current)
+                proj_summary = self._extract_project_summary(current, sample_files=sample_files)
+            elif sample_files:
+                proj_summary = self._extract_project_summary(current, sample_files=sample_files)
 
-            inherited_project = self._find_nearest_project_root(current, root_resolved, project_roots)
+            inherited_project = current_str if is_project else parent_project
             inode = get_dir_inode(current)
             existing = self.store.get_by_path(current_str)
             if existing is None and inode is not None:
@@ -273,6 +282,7 @@ class DirectoryService:
                 project_root=inherited_project,
                 project_markers=markers,
                 project_summary=proj_summary,
+                sample_files=sample_files,
                 depth=depth,
                 inode=inode,
                 exists=True,
@@ -284,8 +294,8 @@ class DirectoryService:
         return upserted, removed, projects_detected
 
     @staticmethod
-    def _extract_project_summary(project_dir: Path) -> str:
-        """Read-only extraction of lightweight project description from manifests or README."""
+    def _extract_project_summary(project_dir: Path, *, sample_files: list[str] | None = None) -> str:
+        """Read-only extraction of lightweight project/directory description from manifests, README, or file list."""
         parts: list[str] = []
         pkg_json = project_dir / "package.json"
         if pkg_json.is_file():
@@ -321,7 +331,13 @@ class DirectoryService:
                 except Exception:
                     pass
                 break
-        return " | ".join(parts)[:300]
+        if sample_files:
+            file_preview = ", ".join(sample_files[:8])
+            if not parts:
+                parts.append(f"包含 {len(sample_files)} 个主要文件：{file_preview}")
+            elif len(parts[0]) < 160:
+                parts.append(f"主要文件：{file_preview}")
+        return " | ".join(parts)[:320]
 
     @staticmethod
     def _find_nearest_project_root(

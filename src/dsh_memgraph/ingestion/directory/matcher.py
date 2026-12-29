@@ -75,13 +75,135 @@ def should_ignore_path(path: Path, root: Path, ignore_patterns: list[str]) -> bo
     return False
 
 
-def detect_project_markers(directory: Path, project_markers: list[str]) -> list[str]:
+_CODE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".jsx",
+        ".cpp",
+        ".cc",
+        ".cxx",
+        ".c",
+        ".h",
+        ".hpp",
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".cs",
+        ".rb",
+        ".php",
+        ".swift",
+        ".ps1",
+        ".sh",
+        ".bat",
+        ".cmd",
+    }
+)
+
+_DOC_AND_ARTIFACT_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".md",
+        ".txt",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".ini",
+        ".cfg",
+        ".reg",
+        ".sql",
+        ".dshpreset",
+    }
+)
+
+_SKIP_SAMPLE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".log",
+        ".tmp",
+        ".bak",
+        ".swp",
+        ".pyc",
+        ".pyo",
+        ".o",
+        ".obj",
+        ".pdb",
+        ".ilk",
+        ".zstd",
+        ".zst",
+        ".sqlite3",
+        ".sqlite3-wal",
+        ".sqlite3-shm",
+        ".lock",
+    }
+)
+
+
+def detect_project_markers(
+    directory: Path,
+    project_markers: list[str],
+    *,
+    allow_lightweight_heuristic: bool = True,
+) -> list[str]:
     found: list[str] = []
     try:
-        names = {p.name for p in directory.iterdir()}
+        entries = list(directory.iterdir())
     except OSError:
         return found
+    names = {p.name for p in entries}
     for marker in project_markers:
-        if marker in names:
+        if any(ch in marker for ch in ("*", "?")):
+            matches = sorted(n for n in names if fnmatch.fnmatch(n, marker))
+            if matches:
+                found.append(matches[0])
+        elif marker in names:
             found.append(marker)
+
+    if not found and allow_lightweight_heuristic:
+        file_names = [p.name for p in entries if p.is_file()]
+        has_readme = any(n.lower() in {"readme.md", "readme.txt", "readme.rst"} for n in file_names)
+        has_code = any(Path(n).suffix.lower() in _CODE_EXTENSIONS for n in file_names)
+        if has_readme and has_code:
+            found.append("readme+code")
     return found
+
+
+def collect_notable_files(
+    directory: Path,
+    ignore_patterns: list[str],
+    *,
+    limit: int = 16,
+) -> list[str]:
+    """Collect a compact, prioritized list of notable direct filenames inside a directory."""
+    try:
+        entries = [p for p in directory.iterdir() if p.is_file()]
+    except OSError:
+        return []
+
+    scored: list[tuple[int, str]] = []
+    for p in entries:
+        name = p.name
+        if name.startswith(".") or should_ignore_name(name, ignore_patterns):
+            continue
+        ext = p.suffix.lower()
+        if ext in _SKIP_SAMPLE_EXTENSIONS:
+            continue
+        low = name.lower()
+        if low in {"readme.md", "readme.txt", "package.json", "pyproject.toml", "cargo.toml", "go.mod", "cmakelists.txt", "makefile"}:
+            prio = 0
+        elif ext in _CODE_EXTENSIONS:
+            prio = 1
+        elif ext in _DOC_AND_ARTIFACT_EXTENSIONS:
+            prio = 2
+        elif ext in {".exe", ".dll"}:
+            prio = 3
+        else:
+            prio = 4
+        scored.append((prio, name))
+
+    scored.sort(key=lambda x: (x[0], x[1].lower()))
+    return [name for _, name in scored[:limit]]

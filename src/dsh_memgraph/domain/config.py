@@ -31,6 +31,7 @@ DEFAULT_IGNORE_PATTERNS: tuple[str, ...] = (
     ".next",
     ".nuxt",
     ".DS_Store",
+    ".dsh-tmp",
 )
 
 DEFAULT_PROJECT_MARKERS: tuple[str, ...] = (
@@ -44,6 +45,10 @@ DEFAULT_PROJECT_MARKERS: tuple[str, ...] = (
     "build.gradle",
     "Makefile",
     "CMakeLists.txt",
+    "meson.build",
+    "*.sln",
+    "*.csproj",
+    "*.vcxproj",
     ".dsh-project",
 )
 

@@ -226,12 +226,74 @@ class DshMemGraphPlugin:
                     "path": p_path,
                     "summary": str(p.properties.get("summary") or ""),
                     "markers": list(p.properties.get("markers") or []),
+                    "sample_files": list(p.properties.get("sample_files") or [])[:12],
                     "event_count": len(matched_events),
                     "recent_events": matched_events[:8],
                 }
             )
         results.sort(key=lambda x: (-int(x["event_count"]), str(x["name"]).lower()))
         return results
+
+    def list_workspace_directories(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return active tracked workspace directories that carry notable files or summaries."""
+        dirs = self.container.directory_store.list_directories(only_existing=True)
+        items: list[dict[str, Any]] = []
+        for d in dirs:
+            if not d.sample_files and not d.project_summary:
+                continue
+            items.append(
+                {
+                    "dir_id": d.dir_id,
+                    "name": d.name,
+                    "path": d.path,
+                    "is_project": d.is_project,
+                    "project_root": d.project_root,
+                    "depth": d.depth,
+                    "summary": d.project_summary,
+                    "sample_files": list(d.sample_files[:14]),
+                }
+            )
+        # Prioritize non-project workspace roots / shallow directories with notable loose files first
+        items.sort(key=lambda x: (int(bool(x["project_root"])), int(x["depth"]), -len(x["sample_files"]), str(x["name"]).lower()))
+        return items[:limit]
+
+    def get_coverage_summary(self) -> dict[str, Any]:
+        """Return explicit coverage & cold-start status so agents never confuse an empty graph with empty PC history."""
+        all_days = self.container.summary_store.list_day_summaries()
+        substantive_days = [d for d in all_days if d.events]
+        filtered_only_days = [d.day for d in all_days if not d.events and d.record_count > 0]
+        total_events = sum(len(d.events) for d in substantive_days)
+        dirs = self.container.directory_store.list_directories(only_existing=True)
+        projects_count = sum(1 for d in dirs if d.is_project)
+        workspace_files_detected = sum(len(d.sample_files) for d in dirs)
+        is_cold_start = total_events == 0
+
+        coverage_warning: str | None = None
+        if is_cold_start:
+            if projects_count > 0 or workspace_files_detected > 0:
+                coverage_warning = (
+                    "当前会话记忆图谱尚无已沉淀的实质会话事件（仅索引了已同步的历史会话，测试/元查询已被过滤），"
+                    "但目录层已在工作区检测到本地项目或活跃文件。"
+                    "请基于 workspace_directories / projects 信息作答，必要时使用 glob/read 补充核查，切勿仅因会话事件为 0 而断定本机无开发记录。"
+                )
+            else:
+                coverage_warning = (
+                    "当前记忆图谱尚无已沉淀的实质会话事件（可能为冷启动或尚未监听对应工作目录）。"
+                    "图谱为空不代表本机无任何历史文件，建议结合 glob/read 检查工作区后再作结论。"
+                )
+
+        return {
+            "total_events": total_events,
+            "substantive_days": len(substantive_days),
+            "filtered_only_days": filtered_only_days[:12],
+            "earliest_day": substantive_days[-1].day if substantive_days else None,
+            "latest_day": substantive_days[0].day if substantive_days else None,
+            "projects_count": projects_count,
+            "active_directories": len(dirs),
+            "workspace_files_detected": workspace_files_detected,
+            "is_cold_start": is_cold_start,
+            "coverage_warning": coverage_warning,
+        }
 
     def list_preferences(self, limit: int = 30) -> list[dict[str, Any]]:
         """Return all standing user preferences and anti-pattern constraints immune to time decay."""

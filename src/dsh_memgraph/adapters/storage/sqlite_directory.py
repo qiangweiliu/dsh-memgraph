@@ -24,9 +24,11 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
                 """
                 INSERT INTO directories (
                     dir_id, path, name, parent_path, root_path,
-                    is_project, project_root, project_markers_json, depth, inode, exists_flag, updated_at
+                    is_project, project_root, project_markers_json,
+                    project_summary, sample_files_json,
+                    depth, inode, exists_flag, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(dir_id) DO UPDATE SET
                     path = excluded.path,
                     name = excluded.name,
@@ -35,6 +37,8 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
                     is_project = excluded.is_project,
                     project_root = excluded.project_root,
                     project_markers_json = excluded.project_markers_json,
+                    project_summary = excluded.project_summary,
+                    sample_files_json = excluded.sample_files_json,
                     depth = excluded.depth,
                     inode = excluded.inode,
                     exists_flag = excluded.exists_flag,
@@ -49,6 +53,8 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
                     1 if node.is_project else 0,
                     node.project_root,
                     json.dumps(node.project_markers, ensure_ascii=False),
+                    node.project_summary or "",
+                    json.dumps(node.sample_files or [], ensure_ascii=False),
                     node.depth,
                     node.inode,
                     1 if node.exists else 0,
@@ -133,6 +139,12 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
 
     @staticmethod
     def _row_to_dir(row: sqlite3.Row) -> DirectoryNode:
+        keys = set(row.keys())
+        raw_samples = row["sample_files_json"] if "sample_files_json" in keys else "[]"
+        try:
+            sample_files = [str(x) for x in json.loads(raw_samples or "[]")]
+        except Exception:
+            sample_files = []
         return DirectoryNode(
             dir_id=row["dir_id"],
             path=row["path"],
@@ -142,6 +154,8 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
             is_project=bool(row["is_project"]),
             project_root=row["project_root"],
             project_markers=json.loads(row["project_markers_json"]),
+            project_summary=str(row["project_summary"] or "") if "project_summary" in keys else "",
+            sample_files=sample_files,
             depth=int(row["depth"]),
             inode=row["inode"],
             exists=bool(row["exists_flag"]),

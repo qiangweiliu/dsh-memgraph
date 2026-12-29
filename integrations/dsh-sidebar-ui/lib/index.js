@@ -415,7 +415,11 @@ function formatTimeWindowLabel(detectedDays) {
   return `${sorted[0]} ~ ${sorted[sorted.length - 1]}（共 ${sorted.length} 天）`;
 }
 
-export function evaluateFastPathTier(userQuery, queryRes, { coverage = null, dayEvents = null } = {}) {
+export function evaluateFastPathTier(
+  userQuery,
+  queryRes,
+  { coverage = null, dayEvents = null, projects = null, workspaceDirectories = null } = {},
+) {
   const q = String(userQuery || '').trim();
   const decision = queryRes?.decision || {};
   const detectedDays = Array.isArray(decision.detected_days) ? decision.detected_days : [];
@@ -431,11 +435,15 @@ export function evaluateFastPathTier(userQuery, queryRes, { coverage = null, day
     return { tier: 'skip', reason: 'meta_plugin_evaluation', topScore, detectedDays, hits, eventHits };
   }
 
-  // Tier 1b: Macro cross-day/project retrospective with compact graph (<= 30 events) -> zero-token deterministic overview
+  // Tier 1b: Macro cross-day/project retrospective with compact graph (<= 30 events) OR cold-start workspace inventory -> zero-token deterministic overview
   if (MACRO_RETROSPECTIVE_RE.test(q)) {
     const totalEvents = Number(coverage?.total_events || (Array.isArray(dayEvents) ? dayEvents.length : 0));
-    if (Array.isArray(dayEvents) && dayEvents.length > 0 && totalEvents <= 30) {
-      return { tier: 'fast_overview', reason: 'compact_macro_overview', topScore, detectedDays, hits, eventHits };
+    const hasWorkspaceSignals =
+      (Array.isArray(projects) && projects.length > 0)
+      || (Array.isArray(workspaceDirectories) && workspaceDirectories.length > 0)
+      || Boolean(coverage?.is_cold_start);
+    if ((Array.isArray(dayEvents) && dayEvents.length > 0 && totalEvents <= 30) || (totalEvents === 0 && hasWorkspaceSignals)) {
+      return { tier: 'fast_overview', reason: totalEvents === 0 ? 'cold_start_workspace_overview' : 'compact_macro_overview', topScore, detectedDays, hits, eventHits };
     }
     return { tier: 'llm_judge', reason: 'macro_retrospective', topScore, detectedDays, hits, eventHits };
   }
@@ -459,10 +467,18 @@ export function evaluateFastPathTier(userQuery, queryRes, { coverage = null, day
   return { tier: 'llm_judge', reason: 'ambiguous_memory_query', topScore, detectedDays, hits, eventHits };
 }
 
-export function formatFastOverviewMemoryBlock({ dayEvents = [], projects = [], preferences = [], coverage = null } = {}) {
+export function formatFastOverviewMemoryBlock({
+  dayEvents = [],
+  projects = [],
+  workspaceDirectories = [],
+  preferences = [],
+  coverage = null,
+} = {}) {
   const items = Array.isArray(dayEvents) ? dayEvents : [];
+  const projList = Array.isArray(projects) ? projects : [];
+  const wsList = Array.isArray(workspaceDirectories) ? workspaceDirectories : [];
   const covHint = formatCoverageHint(coverage);
-  if (items.length === 0 && (!Array.isArray(projects) || projects.length === 0)) return '';
+  if (items.length === 0 && projList.length === 0 && wsList.length === 0 && !coverage?.coverage_warning) return '';
 
   const factEvents = items.filter((e) => normalizeSourceOrigin(e.source_origin) !== 'agent_output').slice(0, 24);
   const agentEvents = items.filter((e) => normalizeSourceOrigin(e.source_origin) === 'agent_output').slice(0, 2);
@@ -485,9 +501,13 @@ export function formatFastOverviewMemoryBlock({ dayEvents = [], projects = [], p
     return extra.length ? `${line}\n${extra.join('\n')}` : line;
   };
 
+  const isColdStart = factEvents.length === 0 && agentEvents.length === 0;
+  const statusAttr = isColdStart ? 'cold_start_workspace_overview' : 'grounded_overview';
   const lines = [
-    '<dsh-memgraph-memory status="grounded_overview" mode="fast_path">',
-    '[参考边界] 以下为本机知识图谱完整事件时间线（已按来源物理分离；涵盖会话记录与工作区 Git 提交里程碑）。',
+    `<dsh-memgraph-memory status="${statusAttr}" mode="fast_path">`,
+    isColdStart
+      ? '[冷启动覆盖边界] 当前会话记忆图谱尚无已沉淀的实质会话事件（仅含测试/元查询的日期已被写门控过滤），但目录层已实时扫描到以下本地项目与工作区文件。如需了解具体脚本/文档细节，可直接用 read 查看对应文件，切勿因会话事件为 0 而断定本机无开发记录。'
+      : '[参考边界] 以下为本机知识图谱完整事件时间线（已按来源物理分离；涵盖会话记录与工作区 Git 提交里程碑）。',
     ANTI_REDUNDANT_TOOL_NOTE,
   ];
   const prefLines = (Array.isArray(preferences) ? preferences : [])
@@ -507,13 +527,30 @@ export function formatFastOverviewMemoryBlock({ dayEvents = [], projects = [], p
     lines.push(ANTI_CONFIRMATION_BIAS_GUARDRAIL);
     agentEvents.forEach((ev, idx) => lines.push(renderEv(ev, idx)));
   }
-  if (Array.isArray(projects) && projects.length > 0) {
+  if (projList.length > 0) {
     lines.push('\n### 已识别本地项目');
-    projects.slice(0, 8).forEach((p) => {
-      lines.push(`- ${p.name} (${p.path}): ${String(p.summary || '').slice(0, 100)}`);
+    projList.slice(0, 10).forEach((p) => {
+      const files = Array.isArray(p.sample_files) && p.sample_files.length
+        ? ` | 代表文件: ${p.sample_files.slice(0, 6).join(', ')}`
+        : '';
+      lines.push(`- ${p.name} (${p.path}): ${String(p.summary || '').slice(0, 140)}${files}`);
     });
   }
-  if (covHint) {
+  const projectPaths = new Set(projList.map((p) => String(p.path || '').toLowerCase()));
+  const extraWsDirs = wsList.filter((d) => !projectPaths.has(String(d.path || '').toLowerCase()));
+  if (extraWsDirs.length > 0) {
+    lines.push('\n### 工作区活跃目录与文件清单（非标准项目目录）');
+    extraWsDirs.slice(0, 8).forEach((d) => {
+      const files = Array.isArray(d.sample_files) && d.sample_files.length
+        ? d.sample_files.slice(0, 12).join(', ')
+        : '';
+      const desc = d.summary ? String(d.summary).slice(0, 160) : (files ? `主要文件: ${files}` : '');
+      lines.push(`- ${d.name} (${d.path}): ${desc}${files && !desc.includes(files.slice(0, 20)) ? ` | 文件: ${files}` : ''}`);
+    });
+  }
+  if (coverage?.coverage_warning) {
+    lines.push(`\n[覆盖提示] ${coverage.coverage_warning}`);
+  } else if (covHint) {
     lines.push(`\n[图谱覆盖] ${covHint}`);
   }
   lines.push('</dsh-memgraph-memory>');
@@ -925,7 +962,8 @@ const TOOL_SPECS = [
   },
   {
     name: 'memory_days',
-    description: 'List summarized daily timelines and key events (optionally filtered to one YYYY-MM-DD day).',
+    description:
+      'List summarized daily timelines and substantive key events (optionally filtered to one YYYY-MM-DD day). Separates filtered-only test/meta days from substantive days and emits a coverage warning during cold start.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -937,20 +975,33 @@ const TOOL_SPECS = [
       const path = args?.day ? `/days?day=${encodeURIComponent(String(args.day))}` : '/days';
       const res = await callDaemonJson(daemonUrl, 'GET', path, { signal: exec?.signal });
       if (Array.isArray(res.data)) {
-        return {
-          status: res.status,
-          data: {
-            count: res.data.length,
-            days: res.data,
-          },
+        const substantive = res.data.filter((d) => Array.isArray(d?.events) && d.events.length > 0);
+        const filteredOnly = res.data
+          .filter((d) => !Array.isArray(d?.events) || d.events.length === 0)
+          .map((d) => ({
+            day: d.day,
+            record_count: d.record_count || 0,
+            overview: d.overview || '仅包含测试或元查询，已由写门控过滤',
+          }));
+        const out = {
+          substantive_days_count: substantive.length,
+          days: substantive,
+          filtered_only_days_count: filteredOnly.length,
+          filtered_only_days: filteredOnly,
         };
+        if (substantive.length === 0) {
+          out.coverage_warning =
+            '当前会话记忆图谱暂无实质会话事件（图谱仅索引已同步的历史会话，不包含未产生会话记录的工作区散落脚本与文件）。回答本机做过什么前，请务必查看 memory_projects（含 workspace_directories 文件清单）或用 glob/read 实地核查工作区，切勿断定本机无开发记录。';
+        }
+        return { status: res.status, data: out };
       }
       return res;
     },
   },
   {
     name: 'memory_projects',
-    description: 'List detected workspace projects with their local paths, README/manifest summaries, and cross-day longitudinal event timelines.',
+    description:
+      'List detected workspace projects (including lightweight README+code directories) AND unattached workspace directories with their notable files, summaries, and cold-start coverage status.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -962,7 +1013,7 @@ const TOOL_SPECS = [
   },
   {
     name: 'memory_graph_stats',
-    description: 'Return bi-temporal graph statistics and optional Mermaid flowchart.',
+    description: 'Return bi-temporal graph statistics, cold-start coverage warning when events=0, and optional Mermaid flowchart.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -974,6 +1025,15 @@ const TOOL_SPECS = [
     async invoke(daemonUrl, args, exec) {
       const statsRes = await callDaemonJson(daemonUrl, 'GET', '/stats', { signal: exec?.signal });
       const out = { stats: statsRes.data };
+      if (Number(statsRes.data?.memory_events || 0) === 0) {
+        const projRes = await callDaemonJson(daemonUrl, 'GET', '/projects', { signal: exec?.signal, timeoutMs: 2500 }).catch(() => null);
+        if (projRes?.data?.workspace_directories) {
+          out.workspace_directories = projRes.data.workspace_directories;
+        }
+        out.coverage_warning =
+          projRes?.data?.coverage?.coverage_warning
+          || '当前记忆图谱尚无已索引会话事件（冷启动或仅有过滤掉的测试会话）。请结合 workspace_directories 或使用 glob/read 检查工作区文件，切勿直接断定本机无工作记录。';
+      }
       if (args?.include_mermaid) {
         const qs = args.scope ? `?scope=${encodeURIComponent(String(args.scope))}` : '';
         const mRes = await callDaemonJson(daemonUrl, 'GET', `/export-graph${qs}`, { signal: exec?.signal });
@@ -1835,6 +1895,7 @@ export function apply(ctx, config = {}) {
                 let daysList = [];
                 let dayEvents = [];
                 let projectsList = [];
+                let workspaceDirectories = [];
                 let preferencesList = [];
                 let coverage = null;
 
@@ -1857,6 +1918,7 @@ export function apply(ctx, config = {}) {
                   daysList = pushResp.data.days_overview || [];
                   dayEvents = pushResp.data.day_events || [];
                   projectsList = pushResp.data.projects || [];
+                  workspaceDirectories = pushResp.data.workspace_directories || [];
                   preferencesList = pushResp.data.preferences || [];
                   coverage = pushResp.data.coverage || null;
                 } else {
@@ -1881,11 +1943,18 @@ export function apply(ctx, config = {}) {
                   ]);
                   daysList = dResp.data || [];
                   projectsList = pResp.data?.projects || [];
+                  workspaceDirectories = pResp.data?.workspace_directories || [];
+                  coverage = pResp.data?.coverage || null;
                   preferencesList = prefResp.data?.preferences || [];
                 }
 
                 // 3-Tier Adaptive Fast-Path: eliminate auxiliary LLM latency on non-memory turns, crisp hits & compact overviews
-                const fastEval = evaluateFastPathTier(trimmedQuery, queryRes, { coverage, dayEvents });
+                const fastEval = evaluateFastPathTier(trimmedQuery, queryRes, {
+                  coverage,
+                  dayEvents,
+                  projects: projectsList,
+                  workspaceDirectories,
+                });
                 let memoryBlock = '';
                 if (fastEval.tier === 'skip') {
                   memoryBlock = '';
@@ -1893,6 +1962,7 @@ export function apply(ctx, config = {}) {
                   memoryBlock = formatFastOverviewMemoryBlock({
                     dayEvents,
                     projects: projectsList,
+                    workspaceDirectories,
                     preferences: preferencesList,
                     coverage,
                   });
