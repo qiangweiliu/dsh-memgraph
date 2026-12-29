@@ -141,7 +141,7 @@ class LocalHTTPDaemon:
                     if parsed.path in {"/", "/ui"}:
                         self._send_html(HTTPStatus.OK, render_flow_ui_html())
                     elif parsed.path == "/health":
-                        self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.2.0"})
+                        self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.2.1"})
                     elif parsed.path == "/settings":
                         self._send_json(HTTPStatus.OK, plugin.get_settings())
                     elif parsed.path == "/token-usage":

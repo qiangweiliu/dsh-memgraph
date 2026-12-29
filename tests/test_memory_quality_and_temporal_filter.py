@@ -1018,6 +1018,59 @@ class TestMemoryQualityAndTemporalFilter(unittest.TestCase):
                 self.assertTrue(detail["found"])
                 self.assertIn("Workspace Git Activity", detail["snippets"][0]["raw_content"])
 
+    def test_zstd_http_bridge_fallback_when_python_lacks_zstd(self) -> None:
+        import http.server
+        import os
+        import threading
+        from unittest.mock import patch
+        from dsh_memgraph.adapters.raw_memory import local_files
+
+        expected = b'{"type":"session","id":"s1"}\n'
+
+        class _BridgeHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                if self.headers.get("Authorization") != "Bearer tok-123":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(expected)))
+                self.end_headers()
+                self.wfile.write(expected)
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _BridgeHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            orig_import = __import__
+
+            def _block_zstd(name, *args, **kwargs):
+                if name in {"compression", "zstandard"} or name.startswith("compression."):
+                    raise ImportError("simulated Python 3.12 without zstd")
+                return orig_import(name, *args, **kwargs)
+
+            with (
+                patch("builtins.__import__", side_effect=_block_zstd),
+                patch.dict(
+                    os.environ,
+                    {
+                        "DSH_MEMGRAPH_ZSTD_URL": f"http://127.0.0.1:{port}/v1/zstd/decompress",
+                        "DSH_MEMGRAPH_ZSTD_TOKEN": "tok-123",
+                    },
+                ),
+            ):
+                out = local_files._decompress_zstd(b"fake-zstd-frame")
+                self.assertEqual(out, expected)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

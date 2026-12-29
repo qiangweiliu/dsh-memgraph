@@ -920,6 +920,8 @@ function upsertRun(run) {
   }
 }
 
+const API_BASE = window.location.pathname.startsWith("/memgraph") ? "/memgraph" : "";
+
 function connectSSE() {
   if (activeEventSource) {
     activeEventSource.close();
@@ -929,8 +931,8 @@ function connectSSE() {
   const fDot = document.getElementById("footerDot");
   const txt = document.getElementById("sseText");
   const es = activeSessionId
-    ? new EventSource(`/events?session_id=${encodeURIComponent(activeSessionId)}`)
-    : new EventSource("/events");
+    ? new EventSource(`${API_BASE}/events?session_id=${encodeURIComponent(activeSessionId)}`)
+    : new EventSource(`${API_BASE}/events`);
   activeEventSource = es;
   es.onopen = () => { dot.className = "dot live"; fDot.className = "dot live"; txt.textContent = activeSessionId ? `已连 (${activeSessionId})` : "实时已连接"; };
   es.onerror = () => { dot.className = "dot error"; fDot.className = "dot error"; txt.textContent = "重连中…"; };
@@ -968,7 +970,7 @@ async function triggerPost(url, payload) {
   busy.textContent = "执行中…";
   try {
     const body = activeSessionId ? { ...payload, session_id: activeSessionId } : payload;
-    await fetch(url, {
+    await fetch(`${API_BASE}${url}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -994,7 +996,7 @@ document.getElementById("runConsBtn").addEventListener("click", () => {
 document.getElementById("cancelRunBtn").addEventListener("click", () => {
   const run = currentRun();
   if (!run || run.status !== "running") return;
-  fetch("/cancel", {
+  fetch(`${API_BASE}/cancel`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ run_id: run.run_id, reason: "UI 手动中断" }),
@@ -1005,7 +1007,7 @@ async function loadStorageSettings() {
   const msgEl = document.getElementById("settingsMsg");
   const stateEl = document.getElementById("settingsState");
   try {
-    const res = await fetch("/settings");
+    const res = await fetch(`${API_BASE}/settings`);
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "加载设置失败");
     document.getElementById("dataDirInput").value = data.plugin_data_dir || "";
@@ -1026,7 +1028,7 @@ async function applyDataDir(targetDir) {
   msgEl.textContent = "正在切换目录…";
   msgEl.style.color = "var(--accent)";
   try {
-    const res = await fetch("/settings/data-dir", {
+    const res = await fetch(`${API_BASE}/settings/data-dir`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ plugin_data_dir: targetDir, migrate_existing: migrate }),
@@ -1088,14 +1090,14 @@ function renderTokenUsage(data) {
 
 async function loadTokenUsage() {
   try {
-    const res = await fetch("/token-usage");
+    const res = await fetch(`${API_BASE}/token-usage`);
     if (res.ok) renderTokenUsage(await res.json());
   } catch (_) {}
 }
 
 document.getElementById("resetTokenBtn").addEventListener("click", async () => {
   try {
-    const res = await fetch("/token-usage/reset", { method: "POST" });
+    const res = await fetch(`${API_BASE}/token-usage/reset`, { method: "POST" });
     if (res.ok) renderTokenUsage(await res.json());
   } catch (_) {}
 });

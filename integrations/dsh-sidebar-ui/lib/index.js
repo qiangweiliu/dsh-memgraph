@@ -12,39 +12,176 @@
 
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
+import zlib from 'node:zlib';
 
 export const name = 'dsh-memgraph';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
+const PKG_ROOT = resolve(__dirname, '..');
 const PLUGIN_ROOT = resolve(__dirname, '..', '..', '..');
-const DEFAULT_PLUGIN_DATA_DIR = join(PLUGIN_ROOT, 'data');
-const DEFAULT_CONFIG_PATH = join(DEFAULT_PLUGIN_DATA_DIR, 'dsh-memgraph.config.json');
+const IN_NODE_MODULES = PKG_ROOT.replace(/\\/g, '/').includes('/node_modules/');
 
 const DSH_HOME = process.env.DSH_HOME
   || join(process.env.USERPROFILE || process.env.HOME || homedir(), '.dsh');
 
-function resolvePythonBin(config) {
+const DEFAULT_PLUGIN_DATA_DIR = IN_NODE_MODULES
+  ? join(DSH_HOME, 'memgraph-data')
+  : join(PLUGIN_ROOT, 'data');
+const DEFAULT_CONFIG_PATH = join(DEFAULT_PLUGIN_DATA_DIR, 'dsh-memgraph.config.json');
+
+function resolvePythonSrcPaths() {
+  const candidates = [
+    join(PKG_ROOT, 'py_src'),
+    join(PLUGIN_ROOT, 'src'),
+  ];
+  return candidates.filter((p) => existsSync(join(p, 'dsh_memgraph')));
+}
+
+function isWindowsStoreStub(exePath) {
+  return process.platform === 'win32' && /\\windowsapps\\python/i.test(String(exePath || ''));
+}
+
+export function resolvePythonBin(config) {
   if (config?.pythonPath && existsSync(config.pythonPath)) return config.pythonPath;
   if (process.env.DSH_MEMGRAPH_PYTHON && existsSync(process.env.DSH_MEMGRAPH_PYTHON)) {
     return process.env.DSH_MEMGRAPH_PYTHON;
   }
+  const pyExe = process.platform === 'win32' ? 'python.exe' : 'python3';
   const candidates = [
-    join(PLUGIN_ROOT, 'runtime', 'python', 'python.exe'),
-    join(DSH_HOME, 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python', 'python.exe'),
-    'D:\\Python314\\python.exe',
-    'C:\\Python314\\python.exe',
-    'python',
+    join(PKG_ROOT, 'runtime', 'python', pyExe),
+    join(PLUGIN_ROOT, 'runtime', 'python', pyExe),
   ];
-  for (const cand of candidates) {
-    if (cand === 'python' || existsSync(cand)) return cand;
+
+  // Dynamically discover DSH's own bundled Python relative to process.execPath (Electron or bundled Node)
+  let walk = dirname(process.execPath);
+  for (let depth = 0; depth < 6; depth += 1) {
+    candidates.push(join(walk, 'python', pyExe));
+    candidates.push(join(walk, 'python', 'bin', pyExe));
+    candidates.push(join(walk, 'dependencies', 'python', pyExe));
+    candidates.push(join(walk, 'dependencies', 'python', 'bin', pyExe));
+    candidates.push(join(walk, 'resources', 'runtime', 'primary-runtime', 'dependencies', 'python', pyExe));
+    candidates.push(join(walk, 'resources', 'runtime', 'primary-runtime', 'dependencies', 'python', 'bin', pyExe));
+    const parent = dirname(walk);
+    if (!parent || parent === walk) break;
+    walk = parent;
   }
-  return 'python';
+
+  candidates.push(
+    join(DSH_HOME, 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python', pyExe),
+    join(DSH_HOME, 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python', 'bin', pyExe),
+  );
+
+  if (process.platform === 'win32') {
+    const localApp = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
+    candidates.push(
+      join(localApp, 'Programs', 'DeepSeek Harness', 'resources', 'runtime', 'primary-runtime', 'dependencies', 'python', 'python.exe'),
+      'D:\\Python314\\python.exe',
+      'C:\\Python314\\python.exe',
+      'C:\\Python313\\python.exe',
+      'C:\\Python312\\python.exe',
+    );
+    const pyProgramsDir = join(localApp, 'Programs', 'Python');
+    if (existsSync(pyProgramsDir)) {
+      try {
+        const subdirs = readdirSync(pyProgramsDir).filter((d) => /^Python3\d+$/i.test(d)).sort().reverse();
+        for (const sub of subdirs) {
+          candidates.push(join(pyProgramsDir, sub, 'python.exe'));
+        }
+      } catch { /* ignore */ }
+    }
+  } else {
+    candidates.push('/usr/local/bin/python3', '/usr/bin/python3');
+  }
+
+  // Search explicit PATH entries while skipping broken Windows Store python.exe stubs
+  const pathSep = process.platform === 'win32' ? ';' : ':';
+  for (const dir of String(process.env.PATH || '').split(pathSep)) {
+    const trimmed = dir.trim();
+    if (!trimmed) continue;
+    for (const binName of process.platform === 'win32' ? ['python.exe', 'python3.exe'] : ['python3', 'python']) {
+      const full = join(trimmed, binName);
+      if (!isWindowsStoreStub(full)) candidates.push(full);
+    }
+  }
+
+  for (const cand of candidates) {
+    if (cand && !isWindowsStoreStub(cand) && existsSync(cand)) return cand;
+  }
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+
+function ensureDefaultConfigFile(cfgPath, dataDir) {
+  if (existsSync(cfgPath)) return cfgPath;
+  try {
+    mkdirSync(dirname(cfgPath), { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+    const rawDir = join(DSH_HOME, 'sessions');
+    const defaultWs = join(homedir(), 'Documents', 'deepseek-harness', 'default-workspace');
+    const watchRoots = [];
+    if (existsSync(defaultWs)) watchRoots.push(defaultWs);
+    const cfg = {
+      raw_memory_dir: rawDir,
+      plugin_data_dir: dataDir,
+      db_filename: 'memgraph_v2.sqlite3',
+      llm: { enabled: false, api_base: 'https://api.openai.com/v1', api_key: null, model: 'gpt-4o-mini', timeout_seconds: 60.0, temperature: 0.2 },
+      embedding: { enabled: false, local_fallback: true, api_base: 'https://api.openai.com/v1', api_key: null, model: 'text-embedding-3-small', timeout_seconds: 30.0 },
+      summarization: { export_daily_markdown: true, max_events_per_day: 30, min_record_chars: 8 },
+      directory: { watch_roots: watchRoots, respect_gitignore: true, max_depth: 8, debounce_ms: 250, poll_interval_seconds: 1.0, prefer_watchdog: true, ingest_git_commits: true },
+      arbitration: { use_llm_for_ambiguous: false },
+      daemon: { host: '127.0.0.1', port: 18765 },
+    };
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf-8');
+  } catch { /* fallback to daemon defaults */ }
+  return cfgPath;
+}
+
+function escapeHtmlBasic(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function renderDaemonDiagnosticHtml({ daemonUrl, pythonBin, pySrcPaths, configPath, lastDaemonError }) {
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>dsh-memgraph 启动诊断</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #131316; color: rgba(255,255,255,0.9); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 36px 24px; }
+  .card { background: #18181c; border: 1px solid rgba(255,255,255,0.12); border-radius: 14px; padding: 22px 24px; }
+  h2 { margin: 0 0 8px; font-size: 16px; color: #f45b69; }
+  p { margin: 0 0 14px; font-size: 13px; color: rgba(255,255,255,0.68); line-height: 1.6; }
+  .kv { font-size: 12px; margin: 6px 0; color: rgba(255,255,255,0.78); word-break: break-all; }
+  .kv b { color: rgba(255,255,255,0.95); }
+  pre { background: #111114; border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 12px; font-size: 11px; color: #fda4af; overflow: auto; max-height: 220px; white-space: pre-wrap; }
+  button { margin-top: 12px; background: rgba(91,155,255,0.16); border: 1px solid rgba(91,155,255,0.55); color: #5b9bff; border-radius: 8px; padding: 7px 14px; font-size: 13px; font-weight: 600; cursor: pointer; }
+  button:hover { background: rgba(91,155,255,0.26); }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h2>dsh-memgraph 本地守护进程尚未就绪</h2>
+      <p>插件前端已成功加载，但本地 Python 图谱引擎未能在超时窗口内响应 <code>${escapeHtmlBasic(daemonUrl)}/health</code>。请查看下方诊断信息或点击重试：</p>
+      <div class="kv"><b>Python 路径：</b>${escapeHtmlBasic(pythonBin)}</div>
+      <div class="kv"><b>内置源码路径：</b>${escapeHtmlBasic(pySrcPaths.join(' | ') || '(未找到 py_src / src)')}</div>
+      <div class="kv"><b>配置文件：</b>${escapeHtmlBasic(configPath)}</div>
+      <pre>${escapeHtmlBasic(lastDaemonError || '暂无 stderr 输出（可能正在冷启动初始化，点击下方重试即可）。')}</pre>
+      <button onclick="location.reload()">重试连接</button>
+    </div>
+  </div>
+</body>
+</html>`;
 }
 
 function probeHealth(daemonUrl, timeoutMs = 1500) {
@@ -164,11 +301,20 @@ function proxyRequest(daemonUrl, upstreamPath, request, response) {
     }
   });
 
-  request.on('close', () => {
-    if (!upstream.destroyed) upstream.destroy();
+  // Node 18+/24 emits `request.close` as soon as a GET request body finishes;
+  // only abort upstream when the *response* closes prematurely before finishing!
+  response.on('close', () => {
+    if (!response.writableEnded && !upstream.destroyed) {
+      upstream.destroy();
+    }
   });
 
-  request.pipe(upstream);
+  const method = (request.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD') {
+    upstream.end();
+  } else {
+    request.pipe(upstream);
+  }
 }
 
 function extractTextContent(content) {
@@ -888,6 +1034,7 @@ export function apply(ctx, config = {}) {
 
   let spawnedChild = null;
   let ensurePromise = null;
+  let lastDaemonError = '';
   let bgSyncTimer = null;
   let bgSyncInFlight = false;
   let agentsService = null;
@@ -1040,15 +1187,39 @@ export function apply(ctx, config = {}) {
     if (bridgeServer && bridgePort) return Promise.resolve(bridgePort);
     return new Promise((resolve) => {
       const server = http.createServer((req, res) => {
-        if (req.method !== 'POST' || !req.url?.startsWith('/v1/chat/completions')) {
-          res.writeHead(404, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'not found' }));
-          return;
-        }
         const auth = String(req.headers.authorization || '');
         if (auth !== `Bearer ${bridgeToken}`) {
           res.writeHead(401, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
+        // Native Node v24 zstd decompression endpoint so DSH's bundled Python 3.12 reads .zstd with 0 pip deps
+        if (req.method === 'POST' && req.url?.startsWith('/v1/zstd/decompress')) {
+          const chunks = [];
+          req.on('data', (c) => chunks.push(c));
+          req.on('end', () => {
+            try {
+              if (typeof zlib.zstdDecompressSync !== 'function') {
+                res.writeHead(501, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'Node zstdDecompressSync unavailable' }));
+                return;
+              }
+              const decompressed = zlib.zstdDecompressSync(Buffer.concat(chunks));
+              res.writeHead(200, {
+                'Content-Type': 'application/octet-stream',
+                'Content-Length': String(decompressed.length),
+              });
+              res.end(decompressed);
+            } catch (err) {
+              res.writeHead(500, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: String(err?.message ?? err) }));
+            }
+          });
+          return;
+        }
+        if (req.method !== 'POST' || !req.url?.startsWith('/v1/chat/completions')) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'not found' }));
           return;
         }
         const chunks = [];
@@ -1115,6 +1286,8 @@ export function apply(ctx, config = {}) {
 
     ensurePromise = (async () => {
       try {
+        lastDaemonError = '';
+        ensureDefaultConfigFile(configPath, DEFAULT_PLUGIN_DATA_DIR);
         const portNum = await ensureLlmBridge();
         const u = new URL(daemonUrl);
         const host = u.hostname || '127.0.0.1';
@@ -1125,12 +1298,14 @@ export function apply(ctx, config = {}) {
         }
         args.push('serve', '--host', host, '--port', String(port));
 
-        const bundledSrc = join(PLUGIN_ROOT, 'src');
+        const pySrcPaths = resolvePythonSrcPaths();
         const pyPathSep = process.platform === 'win32' ? ';' : ':';
-        const existingPyPath = process.env.PYTHONPATH ? `${pyPathSep}${process.env.PYTHONPATH}` : '';
+        const existingPyPath = process.env.PYTHONPATH ? [process.env.PYTHONPATH] : [];
+        const combinedPyPath = [...pySrcPaths, ...existingPyPath].filter(Boolean).join(pyPathSep);
         const childEnv = {
           ...process.env,
-          PYTHONPATH: existsSync(bundledSrc) ? `${bundledSrc}${existingPyPath}` : (process.env.PYTHONPATH || ''),
+          PYTHONPATH: combinedPyPath,
+          PYTHONIOENCODING: 'utf-8',
           DSH_MEMGRAPH_DEFAULT_DATA_DIR: DEFAULT_PLUGIN_DATA_DIR,
           DSH_MEMGRAPH_LOCAL_EMBEDDING: '1',
           DSH_MEMGRAPH_GIT_ACTIVITY: '1',
@@ -1140,25 +1315,38 @@ export function apply(ctx, config = {}) {
           childEnv.DSH_MEMGRAPH_API_BASE = `http://127.0.0.1:${portNum}/v1`;
           childEnv.DSH_MEMGRAPH_API_KEY = bridgeToken;
           childEnv.DSH_MEMGRAPH_LLM_MODEL = 'dsh-auxiliary';
+          childEnv.DSH_MEMGRAPH_ZSTD_URL = `http://127.0.0.1:${portNum}/v1/zstd/decompress`;
+          childEnv.DSH_MEMGRAPH_ZSTD_TOKEN = bridgeToken;
         }
 
         const child = spawn(pythonBin, args, {
-          stdio: 'ignore',
+          stdio: ['ignore', 'ignore', 'pipe'],
           windowsHide: true,
           env: childEnv,
         });
+        child.stderr?.on('data', (chunk) => {
+          lastDaemonError = (lastDaemonError + chunk.toString('utf-8')).slice(-4096);
+        });
+        child.on('error', (err) => {
+          lastDaemonError = `spawn error (${pythonBin}): ${String(err?.message ?? err)}`;
+        });
         child.unref?.();
         spawnedChild = child;
-        child.on('exit', () => {
+        child.on('exit', (code) => {
+          if (code && code !== 0 && !lastDaemonError) {
+            lastDaemonError = `daemon exited with code ${code}`;
+          }
           if (spawnedChild === child) spawnedChild = null;
         });
 
-        for (let i = 0; i < 30; i += 1) {
+        for (let i = 0; i < 40; i += 1) {
           if (await probeHealth(daemonUrl, 500)) return true;
+          if (!spawnedChild) break;
           await new Promise((r) => setTimeout(r, 250));
         }
       } catch (err) {
-        ctx.logger?.warn?.(`[dsh-memgraph] failed to auto-start daemon: ${String(err?.message ?? err)}`);
+        lastDaemonError = String(err?.message ?? err);
+        ctx.logger?.warn?.(`[dsh-memgraph] failed to auto-start daemon: ${lastDaemonError}`);
       } finally {
         ensurePromise = null;
       }
@@ -1274,7 +1462,18 @@ export function apply(ctx, config = {}) {
           kind: 'exact',
           path: `/memgraph${subPath}`,
           handler: async (request, response) => {
-            await ensureDaemon();
+            const ok = await ensureDaemon();
+            if (!ok && subPath === '/ui') {
+              response.writeHead(503, { 'Content-Type': 'text/html; charset=utf-8' });
+              response.end(renderDaemonDiagnosticHtml({
+                daemonUrl,
+                pythonBin,
+                pySrcPaths: resolvePythonSrcPaths(),
+                configPath,
+                lastDaemonError,
+              }));
+              return;
+            }
             proxyRequest(daemonUrl, subPath, request, response);
           },
         }),

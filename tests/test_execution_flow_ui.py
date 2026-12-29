@@ -104,7 +104,8 @@ class TestExecutionFlowUIAndSSE(unittest.TestCase):
                     with urllib.request.urlopen(f"{base}/ui", timeout=5) as r:
                         html = r.read().decode("utf-8")
                         self.assertIn("flowSvg", html)
-                        self.assertIn('EventSource("/events")', html)
+                        self.assertIn("EventSource", html)
+                        self.assertIn("/events", html)
                         self.assertIn("dsh-memgraph:toggle-dock", html)
 
                     # 2. GET /status & /traces

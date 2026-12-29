@@ -43,24 +43,39 @@ Write-Host "Bundle Root : $BundleRoot"
 Write-Host "DSH Home    : $DshHome"
 Write-Host "DSH Profile : $Profile"
 
-# 1. Resolve Python 3.10+
+# 1. Resolve Python 3.10+ (auto-detecting DeepSeek Harness bundled Python 3.12+ first!)
 function Resolve-PythonExe {
-    param([string]$Explicit)
+    param([string]$Explicit, [string]$DshCmdPath)
     if ($Explicit -and (Test-Path $Explicit)) { return (Resolve-Path $Explicit).Path }
     $candidates = @(
         (Join-Path $BundleRoot "runtime\python\python.exe"),
-        (Join-Path $DshHome "dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"),
+        (Join-Path $DshHome "dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe")
+    )
+    if ($DshCmdPath) {
+        # dsh.cmd lives in <DSH>\resources\runtime\cli\bin\dsh.cmd -> 3 levels up is <DSH>\resources\runtime
+        $rtDir = Split-Path (Split-Path (Split-Path $DshCmdPath -Parent) -Parent) -Parent
+        $candidates += (Join-Path $rtDir "primary-runtime\dependencies\python\python.exe")
+    }
+    $candidates += @(
+        (Join-Path $env:LOCALAPPDATA "Programs\DeepSeek Harness\resources\runtime\primary-runtime\dependencies\python\python.exe"),
+        "E:\Users\$env:USERNAME\AppData\Local\Programs\DeepSeek Harness\resources\runtime\primary-runtime\dependencies\python\python.exe",
         "D:\Python314\python.exe",
         "C:\Python314\python.exe",
         "C:\Python313\python.exe",
         "C:\Python312\python.exe"
     )
+    $localPyDir = Join-Path $env:LOCALAPPDATA "Programs\Python"
+    if (Test-Path $localPyDir) {
+        Get-ChildItem -Path $localPyDir -Directory -Filter "Python3*" -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object { $candidates += (Join-Path $_.FullName "python.exe") }
+    }
     foreach ($c in $candidates) {
-        if (Test-Path $c) { return $c }
+        if ($c -and (Test-Path $c) -and ($c -notmatch "\\WindowsApps\\")) { return $c }
     }
     $cmd = Get-Command python -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    throw "Python 3.10+ not found. Please install Python 3.10+ (3.14+ recommended) or pass -PythonPath."
+    if ($cmd -and ($cmd.Source -notmatch "\\WindowsApps\\")) { return $cmd.Source }
+    throw "Python 3.10+ not found. Please install DeepSeek Harness Desktop or Python 3.10+, or pass -PythonPath."
 }
 
 # 2. Resolve dsh.cmd
@@ -83,7 +98,8 @@ function Resolve-DshCmd {
     return ""
 }
 
-$PyExe = Resolve-PythonExe -Explicit $PythonPath
+$DshExe = Resolve-DshCmd -Explicit $DshBin
+$PyExe = Resolve-PythonExe -Explicit $PythonPath -DshCmdPath $DshExe
 $PyVer = (& $PyExe -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')")
 Write-Host "[1/5] Python found: $PyExe (v$PyVer)" -ForegroundColor Green
 
@@ -166,7 +182,6 @@ if (-not (Test-Path $ConfigPath)) {
 }
 
 # 5. Mount DSH plugin offline via local `link:` (zero npm registry calls)
-$DshExe = Resolve-DshCmd -Explicit $DshBin
 if ($DshExe) {
     $LinkSpec = "link:" + ($PluginDir -replace "\\", "/")
     Write-Host "[4/5] Linking plugin into DSH profile '$Profile': $LinkSpec" -ForegroundColor Yellow

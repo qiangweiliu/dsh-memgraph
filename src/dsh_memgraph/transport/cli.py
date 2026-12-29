@@ -153,14 +153,28 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "serve":
-            plugin.sync()
-            if not args.no_watch:
-                backend = plugin.start_watching()
-                print(f"Live directory watcher started (backend={backend})")
+            import threading
+
             daemon = LocalHTTPDaemon(plugin, host=args.host, port=args.port)
+            daemon.start(background=True)
             print(f"Serving dsh-memgraph HTTP daemon on http://{daemon.host}:{daemon.port}")
+
+            def _initial_boot() -> None:
+                try:
+                    plugin.sync()
+                except Exception:
+                    pass
+                if not args.no_watch:
+                    try:
+                        backend = plugin.start_watching()
+                        print(f"Live directory watcher started (backend={backend})")
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_initial_boot, name="dsh-memgraph-boot-sync", daemon=True).start()
             try:
-                daemon.start(background=False)
+                while True:
+                    time.sleep(1.0)
             except KeyboardInterrupt:
                 daemon.stop()
             return 0

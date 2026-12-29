@@ -27,9 +27,19 @@ PLUGIN_DIR="$BUNDLE_ROOT/integrations/dsh-sidebar-ui"
 DATA_DIR="$BUNDLE_ROOT/data"
 CONFIG_PATH="$DATA_DIR/dsh-memgraph.config.json"
 
+if [[ -z "$DSH_BIN" ]]; then
+  DSH_BIN="$(command -v dsh 2>/dev/null || true)"
+fi
+
 if [[ -z "$PYTHON_BIN" ]]; then
-  for cand in python3.14 python3.13 python3.12 python3 python; do
-    if command -v "$cand" >/dev/null 2>&1; then
+  for cand in \
+    "$BUNDLE_ROOT/runtime/python/bin/python3" \
+    "$DSH_HOME_DIR/dsh-runtimes/dsh-primary-runtime/dependencies/python/bin/python3" \
+    python3.14 python3.13 python3.12 python3 python; do
+    if [[ -x "$cand" ]]; then
+      PYTHON_BIN="$cand"
+      break
+    elif command -v "$cand" >/dev/null 2>&1; then
       PYTHON_BIN="$(command -v "$cand")"
       break
     fi

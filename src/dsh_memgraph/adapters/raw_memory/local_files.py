@@ -5,7 +5,10 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
+import subprocess
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -75,7 +78,7 @@ def _is_memory_echo(text: str) -> bool:
 
 
 def _decompress_zstd(raw_bytes: bytes) -> bytes:
-    """Decompress zstd payload using Python 3.14+ stdlib `compression.zstd` or optional `zstandard`."""
+    """Decompress zstd payload via Python 3.14 stdlib, optional `zstandard`, DSH Node v24 bridge, or `zstd` CLI."""
     try:
         from compression import zstd as std_zstd  # type: ignore[import-not-found]
 
@@ -88,9 +91,34 @@ def _decompress_zstd(raw_bytes: bytes) -> bytes:
         dctx = zstandard.ZstdDecompressor()
         with dctx.stream_reader(io.BytesIO(raw_bytes)) as reader:
             return reader.read()
-    except ImportError as exc:
+    except ImportError:
+        pass
+
+    # Fallback 1: Built-in localhost bridge powered by DSH's bundled Node.js v24 native `zlib.zstdDecompressSync`
+    bridge_url = os.environ.get("DSH_MEMGRAPH_ZSTD_URL", "").strip()
+    if bridge_url:
+        headers = {"Content-Type": "application/octet-stream"}
+        token = os.environ.get("DSH_MEMGRAPH_ZSTD_TOKEN", "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(bridge_url, data=raw_bytes, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.read()
+
+    # Fallback 2: System `zstd` CLI if installed
+    try:
+        proc = subprocess.run(
+            ["zstd", "-d", "-c", "-q"],
+            input=raw_bytes,
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        return proc.stdout
+    except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(
-            "Reading .zstd DSH sessions requires Python 3.14+ (stdlib compression.zstd) or `pip install zstandard`."
+            "Reading .zstd DSH sessions requires Python 3.14+ (stdlib compression.zstd), "
+            "DSH Node v24 zstd bridge (DSH_MEMGRAPH_ZSTD_URL), or `zstandard`."
         ) from exc
 
 

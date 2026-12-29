@@ -119,8 +119,9 @@ def build_pure_python_wheel(version: str, out_dir: Path) -> Path:
 
 
 def build_dsh_sidebar_tgz(version: str, out_dir: Path) -> Path:
-    """Package `@dsh-memgraph/dsh-sidebar-ui` as a standard npm/pnpm-compatible .tgz tarball."""
+    """Package `@dsh-memgraph/dsh-sidebar-ui` as a 100% self-contained .tgz embedding `py_src/dsh_memgraph`."""
     pkg_root = REPO_ROOT / "integrations" / "dsh-sidebar-ui"
+    src_pkg = REPO_ROOT / "src" / "dsh_memgraph"
     tgz_path = out_dir / f"dsh-sidebar-ui-{version}.tgz"
     include_items = ["package.json", "cordis.patch.yml", "README.md", "lib", "client"]
 
@@ -135,6 +136,11 @@ def build_dsh_sidebar_tgz(version: str, out_dir: Path) -> Path:
                 for sub in sorted(target.rglob("*")):
                     if sub.is_file() and not _should_skip(sub.relative_to(pkg_root).parts, sub.name):
                         tf.add(sub, arcname=f"package/{sub.relative_to(pkg_root).as_posix()}")
+        # Embed full pure-Python dsh_memgraph backend directly inside the plugin package (zero external deps!)
+        for sub in sorted(src_pkg.rglob("*")):
+            if sub.is_file() and not _should_skip(sub.relative_to(REPO_ROOT / "src").parts, sub.name):
+                rel_py = sub.relative_to(REPO_ROOT / "src").as_posix()
+                tf.add(sub, arcname=f"package/py_src/{rel_py}")
     return tgz_path
 
 
@@ -148,12 +154,17 @@ def _offline_install_guide(version: str) -> str:
 - `scripts/install-offline.ps1`（Windows 一键安装）与 `scripts/install-offline.sh`（Linux/macOS 一键安装）
 
 ## 环境要求
-- DeepSeek Harness Desktop（已安装）
-- Python 3.10+（推荐 **Python 3.14+**，内置标准库 `compression.zstd` 可直接零依赖读取 `.zstd` 会话文件）
+- 仅需已安装 **DeepSeek Harness Desktop**（插件自动复用 DSH 内置的 Python 3.12 + SQLite FTS5 + Node v24 原生 zstd 解压桥接，**无需额外安装 Python、pip、zstandard 或 watchdog**！）
 
-## 一键离线安装
+## 两种 100% 离线安装方式（任选其一）
 
-### Windows (PowerShell)
+### 方式 A：单文件直接安装（最简单）
+直接把 Release 里的 `dsh-sidebar-ui-{version}.tgz` 拷到离线电脑，执行一条命令后重启 DSH Desktop 即可（内置全部 Python 后端源码，零外部依赖）：
+```powershell
+dsh.cmd plugin --profile desktop add ./dsh-sidebar-ui-{version}.tgz
+```
+
+### 方式 B：全量离线压缩包一键安装（Windows PowerShell）
 1. 将本压缩包解压到固定目录（例如 `D:\\dsh-memgraph`，卸载前请勿删除该目录）。
 2. 在解压目录下右键打开 PowerShell，执行：
 ```powershell
@@ -216,6 +227,15 @@ def build_offline_bundles(version: str, wheel_path: Path, out_dir: Path) -> tupl
                 mode = 0o755 if sub.suffix == ".sh" else 0o644
                 files_to_pack.append((f"{prefix}/{rel.as_posix()}", sub.read_bytes(), mode))
 
+    # Embed full dsh_memgraph Python backend inside integrations/dsh-sidebar-ui/py_src as well
+    src_pkg = REPO_ROOT / "src" / "dsh_memgraph"
+    for sub in sorted(src_pkg.rglob("*")):
+        if sub.is_file() and not _should_skip(sub.relative_to(REPO_ROOT / "src").parts, sub.name):
+            rel_py = sub.relative_to(REPO_ROOT / "src").as_posix()
+            files_to_pack.append(
+                (f"{prefix}/integrations/dsh-sidebar-ui/py_src/{rel_py}", sub.read_bytes(), 0o644)
+            )
+
     # Embed pre-built pure-Python wheel & offline install guide at bundle root
     files_to_pack.append((f"{prefix}/{wheel_path.name}", wheel_path.read_bytes(), 0o644))
     files_to_pack.append((f"{prefix}/OFFLINE_INSTALL.md", _offline_install_guide(version).encode("utf-8"), 0o644))
@@ -261,21 +281,27 @@ def main() -> int:
         f"## dsh-memgraph v{version} — 离线安装包\n\n"
         "基于 **六边形架构（Ports & Adapters）+ CQRS 三通道分离 + 双时态知识图谱** 的 DeepSeek Harness (`dsh`) 全局记忆插件。"
         "纯 Python 3.10+ 标准库与 SQLite（WAL + 原生 FTS5 + 本地双语向量表），**零强制外部依赖，支持 100% 离线安装运行**。\n\n"
-        "### 核心特性\n"
+        "### 核心特性（v0.2.1 离线免依赖与 UI 修复）\n"
+        "- **修复离线白屏**：侧栏弹窗改走同源代理 `/memgraph/ui`（自动拉起守护进程且规避 Electron 跨源 CSP 拦截），前端全量接口自适应 `/memgraph` 前缀；启动异常时展示深色诊断面板（含 Python 路径、stderr 与一键重试），绝不白屏。\n"
+        "- **零手动依赖安装**：插件自动复用 DeepSeek Harness 内置的 Python 3.12 与 Node v24 原生 `zlib.zstdDecompressSync`（通过本地桥接免装 `zstandard`），并将完整 `dsh_memgraph` 后端源码内置到 `dsh-sidebar-ui` 插件包内，**单文件 `.tgz` 即可 100% 离线零依赖运行**。\n"
         "- **四层职责清晰收敛**：L1A 事件级总结（精确到 `HH:MM`、`pitfalls` 踩坑记录、`process_steps` 排查/参数过程、隐式偏好与负向纠偏自动提权）"
         "+ L1B 实时目录/项目拓扑（自动排除自身 `data/` 目录）+ L2 双时态全局/局部图谱（含只读 Git 提交里程碑桥接）"
         "+ L4 两级裁决与三路 RRF（`PPR + FTS5 + 256 维本地双语特征向量`）。\n"
-        "- **来源物理隔离与零自指污染**：严格区分 `user_fact` / `workspace_activity` / `tool_log` / `agent_output`，Deny-First 写门控封死元查询与自回声，独立 `recall_audit` 审计表物理隔离回顾轨迹。\n"
-        "- **低延迟零冗余快速通道**：单次往返 `/push-context` + 三层自适应快速通道（常规问答与紧凑宏观盘点 0 辅助模型 Token 消耗），配套侧栏实时执行流 UI、9 个 DSH 原生工具与跨 PC 便携快照同步（`export-bundle` / `import-bundle`）。\n\n"
+        "- **来源物理隔离与零自指污染**：严格区分 `user_fact` / `workspace_activity` / `tool_log` / `agent_output`，Deny-First 写门控封死元查询与自回声，独立 `recall_audit` 审计表物理隔离回顾轨迹。\n\n"
         "### 下载与 100% 离线安装\n\n"
         "| 文件 | 适用场景 |\n"
         "| :--- | :--- |\n"
-        f"| `dsh-memgraph-v{version}-offline.zip` | **推荐（Windows / 通用）**：全量离线包，解压后一键执行安装脚本 |\n"
-        f"| `dsh-memgraph-v{version}-offline.tar.gz` | **Linux / macOS**：全量离线包 |\n"
-        f"| `dsh_memgraph-{version}-py3-none-any.whl` | 纯 Python Wheel（`pip install --no-index --no-deps`） |\n"
-        f"| `dsh-sidebar-ui-{version}.tgz` | DSH 侧栏/工具插件独立离线压缩包 |\n"
+        f"| `dsh-sidebar-ui-{version}.tgz` | **最简（单文件零依赖）**：内置全部 Python 源码与 DSH 插件，一条 `dsh plugin add` 即装即用 |\n"
+        f"| `dsh-memgraph-v{version}-offline.zip` | **Windows 全量离线包**：含源码、Wheel、一键安装/卸载脚本与文档 |\n"
+        f"| `dsh-memgraph-v{version}-offline.tar.gz` | **Linux / macOS 全量离线包** |\n"
+        f"| `dsh_memgraph-{version}-py3-none-any.whl` | 纯 Python Wheel（供独立 CLI/MCP 使用） |\n"
         "| `SHA256SUMS.txt` | 所有产物 SHA-256 校验值 |\n\n"
-        "#### Windows 一键离线安装\n"
+        "#### 方式 A：单文件离线安装（推荐，无需额外安装 Python 或任何依赖）\n"
+        "```powershell\n"
+        f"dsh.cmd plugin --profile desktop add ./dsh-sidebar-ui-{version}.tgz\n"
+        "# 重启 DeepSeek Harness Desktop 即可生效\n"
+        "```\n\n"
+        "#### 方式 B：Windows 全量离线包一键安装\n"
         "```powershell\n"
         f"# 1. 解压 dsh-memgraph-v{version}-offline.zip 到固定目录（如 D:\\dsh-memgraph）\n"
         "# 2. 进入解压目录，在 PowerShell 中执行：\n"

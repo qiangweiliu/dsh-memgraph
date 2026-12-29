@@ -89,6 +89,15 @@ window.__ModuleLoader__.load({
           border-color: rgba(91, 155, 255, 0.55); color: #5b9bff;
           background: rgba(91, 155, 255, 0.14);
         }
+        .dsh-mg-iframe-wrap {
+          position: relative; flex: 1; width: 100%; height: 100%;
+          background: #131316; display: flex; flex-direction: column;
+        }
+        .dsh-mg-loading {
+          position: absolute; inset: 0; z-index: 2;
+          display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
+          background: #131316; color: rgba(255, 255, 255, 0.72); font-size: 13px;
+        }
         .dsh-mg-iframe { width: 100%; height: 100%; border: none; flex: 1; background: #131316; }
         @keyframes dshMgPulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(1.25); } }
       `;
@@ -187,6 +196,13 @@ window.__ModuleLoader__.load({
     }
 
     function FlowModal({ open, onClose }) {
+      const [reloadSeq, setReloadSeq] = React.useState(0);
+      const [loaded, setLoaded] = React.useState(false);
+
+      React.useEffect(() => {
+        if (open) setLoaded(false);
+      }, [open, reloadSeq]);
+
       React.useEffect(() => {
         if (!open || typeof window === 'undefined') return undefined;
         const onKey = (ev) => {
@@ -198,7 +214,12 @@ window.__ModuleLoader__.load({
 
       if (!open) return null;
 
-      const uiUrl = `${DAEMON_FALLBACK}/ui?embedded=modal`;
+      // Always prefer same-origin `/memgraph/ui` mounted on DSH webServer (triggers ensureDaemon & avoids CSP blank screen)
+      const isHttpOrigin = typeof window !== 'undefined' && /^https?:/i.test(window.location?.protocol || '');
+      const baseUi = isHttpOrigin ? '/memgraph/ui' : `${DAEMON_FALLBACK}/ui`;
+      const uiUrl = `${baseUi}?embedded=modal&_r=${reloadSeq}`;
+      const openExternalUrl = isHttpOrigin ? '/memgraph/ui' : `${DAEMON_FALLBACK}/ui`;
+
       const modalNode = h(
         'div',
         {
@@ -222,7 +243,16 @@ window.__ModuleLoader__.load({
                 {
                   type: 'button',
                   className: 'dsh-mg-bar-btn',
-                  onClick: () => window.open(`${DAEMON_FALLBACK}/ui`, '_blank', 'noopener'),
+                  onClick: () => setReloadSeq((n) => n + 1),
+                },
+                '重新加载',
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-mg-bar-btn',
+                  onClick: () => window.open(openExternalUrl, '_blank', 'noopener'),
                 },
                 '浏览器打开',
               ),
@@ -233,11 +263,20 @@ window.__ModuleLoader__.load({
               ),
             ),
           ),
-          h('iframe', {
-            className: 'dsh-mg-iframe',
-            src: uiUrl,
-            title: 'dsh-memgraph 实时执行流程',
-          }),
+          h(
+            'div',
+            { className: 'dsh-mg-iframe-wrap' },
+            !loaded
+              ? h('div', { className: 'dsh-mg-loading' }, '正在连接本地记忆图谱引擎…')
+              : null,
+            h('iframe', {
+              key: reloadSeq,
+              className: 'dsh-mg-iframe',
+              src: uiUrl,
+              title: 'dsh-memgraph 实时执行流程',
+              onLoad: () => setLoaded(true),
+            }),
+          ),
         ),
       );
 
