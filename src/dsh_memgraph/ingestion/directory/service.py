@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -20,8 +21,10 @@ from dsh_memgraph.domain.ports import DirectoryStorePort, FSWatcherPort
 from dsh_memgraph.ingestion.directory.coalescer import DirectoryEventCoalescer
 from dsh_memgraph.ingestion.directory.matcher import (
     collect_notable_files,
+    compute_directory_fingerprint,
     detect_project_markers,
     get_dir_inode,
+    infer_directory_role,
     load_local_ignore_patterns,
     make_dir_id,
     normalize_path,
@@ -61,6 +64,7 @@ class DirectoryService:
             debounce_ms=config.debounce_ms,
             on_flush=self.apply_coalesced_items,
         )
+        self._last_drift_check_monotonic: float = 0.0
 
     def _is_excluded(self, candidate: Path) -> bool:
         if not self._excluded_paths:
@@ -101,12 +105,181 @@ class DirectoryService:
         if self._on_delta is not None:
             self._on_delta(delta)
 
+        self._last_drift_check_monotonic = time.monotonic()
         return {
             "roots_scanned": len(self.config.watch_roots),
             "active_directories": len(all_upserted),
             "projects_detected": projects_detected,
             "directories_removed": len(all_removed_ids),
         }
+
+    def detect_external_drift(
+        self,
+        *,
+        ttl_seconds: float = 5.0,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Fast read-only Stat-Merkle check detecting out-of-band modifications outside the Agent.
+
+        Returns which watch_roots and directories were added, removed, or modified without
+        mutating SQLite or graph state yet (caller decides whether to rescan under write_lock).
+        """
+        now_mono = time.monotonic()
+        if not force and ttl_seconds > 0 and (now_mono - self._last_drift_check_monotonic) < ttl_seconds:
+            return {
+                "checked": False,
+                "skipped_ttl": True,
+                "drift_detected": False,
+                "drifted_roots": [],
+                "added_dirs": [],
+                "removed_dirs": [],
+                "modified_dirs": [],
+                "duration_ms": 0.0,
+            }
+
+        t0 = time.perf_counter()
+        cached_dirs = self.store.list_directories(only_existing=True)
+        cached_by_root: dict[str, dict[str, DirectoryNode]] = {}
+        for d in cached_dirs:
+            cached_by_root.setdefault(d.root_path, {})[d.path] = d
+
+        drifted_roots: list[str] = []
+        added_dirs: list[str] = []
+        removed_dirs: list[str] = []
+        modified_dirs: list[str] = []
+
+        for raw_root in self.config.watch_roots:
+            root = Path(raw_root).expanduser().resolve()
+            root_str = str(root)
+            cached_map = cached_by_root.get(root_str, {})
+            if not root.exists() or not root.is_dir():
+                if cached_map:
+                    drifted_roots.append(root_str)
+                    removed_dirs.extend(sorted(cached_map.keys()))
+                continue
+
+            live_fps = self._probe_root_fingerprints(root)
+            live_paths = set(live_fps.keys())
+            cached_paths = set(cached_map.keys())
+
+            root_added = sorted(live_paths - cached_paths)
+            root_removed = sorted(cached_paths - live_paths)
+            root_modified: list[str] = []
+            for p in sorted(live_paths & cached_paths):
+                live_mtime, live_fp = live_fps[p]
+                cnode = cached_map[p]
+                if not cnode.content_fingerprint or cnode.content_fingerprint != live_fp or cnode.dir_mtime_ns != live_mtime:
+                    root_modified.append(p)
+
+            if root_added or root_removed or root_modified:
+                drifted_roots.append(root_str)
+                added_dirs.extend(root_added)
+                removed_dirs.extend(root_removed)
+                modified_dirs.extend(root_modified)
+
+        self._last_drift_check_monotonic = time.monotonic()
+        dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "checked": True,
+            "skipped_ttl": False,
+            "drift_detected": bool(drifted_roots),
+            "drifted_roots": drifted_roots,
+            "added_dirs": added_dirs[:40],
+            "removed_dirs": removed_dirs[:40],
+            "modified_dirs": modified_dirs[:40],
+            "duration_ms": dur_ms,
+        }
+
+    def rescan_roots(
+        self,
+        roots: list[str],
+        *,
+        cancel_token: CancellationToken | None = None,
+    ) -> dict[str, Any]:
+        """Incrementally rescan only the specified drifted watch_roots and emit DirectoryDelta."""
+        token = cancel_token or NEVER_CANCELLED
+        all_upserted: list[DirectoryNode] = []
+        all_removed_ids: list[str] = []
+        projects_detected = 0
+
+        for raw_root in roots:
+            token.raise_if_cancelled("s_dir_scan", policy="watermark_preserved")
+            root = Path(raw_root).expanduser().resolve()
+            root_str = str(root)
+            if not root.exists() or not root.is_dir():
+                removed = self.store.mark_missing(root_str, set())
+                all_removed_ids.extend(r.dir_id for r in removed)
+                continue
+            upserted, removed, proj_cnt = self._scan_root(root, cancel_token=token)
+            all_upserted.extend(upserted)
+            all_removed_ids.extend(r.dir_id for r in removed)
+            projects_detected += proj_cnt
+
+        delta = DirectoryDelta(
+            upserted=all_upserted,
+            removed_dir_ids=all_removed_ids,
+            full_sync=False,
+            cancel_token=cancel_token,
+        )
+        if self._on_delta is not None and (delta.upserted or delta.removed_dir_ids):
+            self._on_delta(delta)
+
+        self._last_drift_check_monotonic = time.monotonic()
+        return {
+            "roots_rescanned": len(roots),
+            "active_directories": len(all_upserted),
+            "projects_detected": projects_detected,
+            "directories_removed": len(all_removed_ids),
+        }
+
+    def _probe_root_fingerprints(self, root: Path) -> dict[str, tuple[int, str]]:
+        """Ultra-fast os.scandir() traversal computing (dir_mtime_ns, content_fingerprint) per directory."""
+        root_resolved = root.resolve()
+        root_str = str(root_resolved)
+        base_depth = len(root_resolved.parts)
+        results: dict[str, tuple[int, str]] = {}
+        ignore_stack: dict[str, list[str]] = {root_str: list(self.config.ignore_patterns)}
+
+        stack: list[Path] = [root_resolved]
+        while stack:
+            current = stack.pop()
+            current_str = str(current)
+            depth = len(current.parts) - base_depth
+            parent_patterns = ignore_stack.get(str(current.parent), list(self.config.ignore_patterns))
+            cur_patterns = list(parent_patterns)
+            if self.config.respect_gitignore:
+                extra = load_local_ignore_patterns(current)
+                if extra:
+                    cur_patterns.extend(extra)
+            ignore_stack[current_str] = cur_patterns
+
+            child_dirs: list[Path] = []
+            try:
+                with os.scandir(current) as it:
+                    for entry in it:
+                        try:
+                            if not entry.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:
+                            continue
+                        if should_ignore_name(entry.name, cur_patterns):
+                            continue
+                        child_path = Path(entry.path)
+                        if self._is_excluded(child_path):
+                            continue
+                        if depth < self.config.max_depth:
+                            child_dirs.append(child_path)
+            except OSError:
+                continue
+
+            results[current_str] = compute_directory_fingerprint(
+                current,
+                cur_patterns,
+                child_dir_names=[c.name for c in child_dirs],
+            )
+            stack.extend(child_dirs)
+
+        return results
 
     def start_watching(self) -> str:
         if self.watcher is None:
@@ -264,6 +437,17 @@ class DirectoryService:
                 proj_summary = self._extract_project_summary(current, sample_files=sample_files)
 
             inherited_project = current_str if is_project else parent_project
+            dir_mtime_ns, content_fp = compute_directory_fingerprint(
+                current,
+                cur_patterns,
+                child_dir_names=list(dirnames),
+            )
+            role_tag = infer_directory_role(
+                current.name or current_str,
+                is_project=is_project,
+                depth=depth,
+                sample_files=sample_files,
+            )
             inode = get_dir_inode(current)
             existing = self.store.get_by_path(current_str)
             if existing is None and inode is not None:
@@ -283,6 +467,9 @@ class DirectoryService:
                 project_markers=markers,
                 project_summary=proj_summary,
                 sample_files=sample_files,
+                role_tag=role_tag,
+                dir_mtime_ns=dir_mtime_ns,
+                content_fingerprint=content_fp,
                 depth=depth,
                 inode=inode,
                 exists=True,

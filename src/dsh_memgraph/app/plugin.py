@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -233,6 +234,351 @@ class DshMemGraphPlugin:
             )
         results.sort(key=lambda x: (-int(x["event_count"]), str(x["name"]).lower()))
         return results
+
+    def ensure_directory_freshness(
+        self,
+        *,
+        ttl_seconds: float = 5.0,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Detect out-of-band external directory modifications and incrementally rescan drifted roots."""
+        drift = self.container.directory.detect_external_drift(ttl_seconds=ttl_seconds, force=force)
+        if not drift.get("drift_detected"):
+            drift["rescanned"] = False
+            return drift
+
+        with self.container.write_lock:
+            # Re-verify inside lock so concurrent readers never rescan twice
+            recheck = self.container.directory.detect_external_drift(ttl_seconds=0.0, force=True)
+            if not recheck.get("drift_detected"):
+                recheck["rescanned"] = False
+                return recheck
+            rescan_report = self.container.directory.rescan_roots(recheck["drifted_roots"])
+            recheck["rescanned"] = True
+            recheck["rescan_report"] = rescan_report
+            return recheck
+
+    @staticmethod
+    def _tokenize_locate_query(text: str) -> list[str]:
+        raw = (text or "").strip().lower()
+        if not raw:
+            return []
+        tokens: list[str] = []
+        for tok in re.findall(r"[a-z0-9_.\-]+|[\u4e00-\u9fff]+", raw):
+            if len(tok) >= 2:
+                tokens.append(tok)
+            if re.fullmatch(r"[\u4e00-\u9fff]{3,}", tok):
+                for i in range(len(tok) - 1):
+                    tokens.append(tok[i : i + 2])
+        # Deduplicate preserving order
+        seen: set[str] = set()
+        out: list[str] = []
+        for t in tokens:
+            if t not in seen:
+                seen.add(t)
+                out.append(t)
+        return out[:24]
+
+    def locate_directories(
+        self,
+        query: str,
+        *,
+        project: str | None = None,
+        top_k: int = 8,
+        check_drift: bool = True,
+        force_check: bool = False,
+    ) -> dict[str, Any]:
+        """Cross-workspace semantic directory locator with automatic out-of-band drift freshness check."""
+        drift = (
+            self.ensure_directory_freshness(ttl_seconds=0.0 if force_check else 5.0, force=force_check)
+            if check_drift
+            else {"checked": False, "drift_detected": False, "rescanned": False}
+        )
+        dirs = self.container.directory_store.list_directories(only_existing=True)
+        if project:
+            proj_low = project.strip().lower()
+            filtered = [
+                d
+                for d in dirs
+                if proj_low in d.name.lower()
+                or proj_low in (d.project_root or "").lower()
+                or proj_low in d.path.lower()
+            ]
+            if filtered:
+                dirs = filtered
+
+        q_clean = (query or "").strip()
+        q_low = q_clean.lower()
+        tokens = self._tokenize_locate_query(q_clean)
+        dir_by_id = {d.dir_id: d for d in dirs}
+
+        # Signal 1: FTS5 + Vector index boost on PROJECT & DIRECTORY graph nodes
+        search_scores: dict[str, float] = {}
+        if q_clean:
+            try:
+                for hit in self.container.search_index.search_fts(q_clean, limit=25):
+                    nid = hit.node_id
+                    if nid.startswith("proj:"):
+                        nid = "dir:" + nid.split(":", 1)[-1]
+                    if nid in dir_by_id:
+                        search_scores[nid] = search_scores.get(nid, 0.0) + 2.5
+            except Exception:
+                pass
+            try:
+                if self.container.embedding is not None and self.container.embedding.is_available():
+                    q_vec = self.container.embedding.embed_texts([q_clean])[0]
+                    for hit in self.container.search_index.search_vectors(q_vec, limit=20):
+                        if hit.score < 0.22:
+                            continue
+                        nid = hit.node_id
+                        if nid.startswith("proj:"):
+                            nid = "dir:" + nid.split(":", 1)[-1]
+                        if nid in dir_by_id:
+                            search_scores[nid] = search_scores.get(nid, 0.0) + float(hit.score) * 2.0
+            except Exception:
+                pass
+
+        # Signal 2: Historical L2 MemoryEvent linkage boost (find which directory hosted a remembered task)
+        event_hits_by_dir: dict[str, list[dict[str, str]]] = {}
+        if tokens:
+            all_events = self.container.summary_store.list_events()
+            for ev in all_events:
+                ev_hay = f"{ev.title} {ev.summary} {' '.join(ev.entities)} {' '.join(ev.decisions)}".lower()
+                matched_ev_toks = [t for t in tokens if t in ev_hay]
+                if not matched_ev_toks:
+                    continue
+                for rp in ev.related_paths:
+                    rp_norm = str(rp).replace("\\", "/").rstrip("/").lower()
+                    if not rp_norm:
+                        continue
+                    best_d = None
+                    best_len = -1
+                    for d in dirs:
+                        d_norm = d.path.replace("\\", "/").rstrip("/").lower()
+                        if rp_norm == d_norm or rp_norm.startswith(d_norm + "/"):
+                            if len(d_norm) > best_len:
+                                best_d = d
+                                best_len = len(d_norm)
+                    if best_d is not None:
+                        lst = event_hits_by_dir.setdefault(best_d.dir_id, [])
+                        if len(lst) < 3 and not any(x["event_id"] == ev.event_id for x in lst):
+                            lst.append({"event_id": ev.event_id, "day": ev.day, "title": ev.title})
+
+        # Combine signals per directory
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for d in dirs:
+            score = search_scores.get(d.dir_id, 0.0)
+            reasons: list[str] = []
+            if d.dir_id in search_scores:
+                reasons.append("索引语义命中")
+
+            name_low = d.name.lower()
+            path_low = d.path.replace("\\", "/").lower()
+            summary_low = (d.project_summary or "").lower()
+            role_low = (d.role_tag or "").lower()
+            files_low = [(f, f.lower()) for f in d.sample_files]
+
+            if q_low:
+                if q_low == name_low:
+                    score += 8.0
+                    reasons.append(f"目录名精确匹配: {d.name}")
+                elif q_low in name_low:
+                    score += 4.5
+                    reasons.append(f"目录名包含: {d.name}")
+                elif q_low in path_low:
+                    score += 3.0
+                    reasons.append("路径匹配")
+
+                matched_files = [orig for orig, fl in files_low if q_low in fl]
+                if matched_files:
+                    score += 5.5
+                    reasons.append(f"命中代表文件: {', '.join(matched_files[:3])}")
+
+                if q_low in summary_low:
+                    score += 3.5
+                    reasons.append("README/摘要匹配")
+
+                if q_low in role_low and role_low:
+                    score += 2.0
+                    reasons.append(f"目录角色匹配: {d.role_tag}")
+
+                tok_name_hits = sum(1 for t in tokens if t in name_low)
+                tok_file_hits = [orig for orig, fl in files_low if any(t in fl for t in tokens)]
+                tok_sum_hits = sum(1 for t in tokens if t in summary_low)
+                if tok_name_hits:
+                    score += min(4.0, tok_name_hits * 1.6)
+                    if not any("目录名" in r for r in reasons):
+                        reasons.append(f"目录名分词命中 ({tok_name_hits})")
+                if tok_file_hits:
+                    score += min(4.5, len(tok_file_hits) * 1.4)
+                    if not any("代表文件" in r for r in reasons):
+                        reasons.append(f"文件分词命中: {', '.join(tok_file_hits[:3])}")
+                if tok_sum_hits:
+                    score += min(3.2, tok_sum_hits * 0.9)
+                    if not any("摘要" in r for r in reasons):
+                        reasons.append("摘要分词命中")
+            else:
+                # Empty query -> return key projects and root directories cleanly
+                score = (3.0 if d.is_project else 1.0) + max(0.0, 1.0 - d.depth * 0.2) + min(1.5, len(d.sample_files) * 0.1)
+                reasons.append("项目根目录" if d.is_project else "工作区目录")
+
+            rel_evs = event_hits_by_dir.get(d.dir_id, [])
+            if rel_evs:
+                score += min(4.5, len(rel_evs) * 2.2)
+                reasons.append(f"关联历史事件: {rel_evs[0]['title']}")
+
+            if q_low and score <= 0.0:
+                continue
+
+            # Small tie-breaker favoring projects & shallower hubs
+            score += (0.35 if d.is_project else 0.0) + max(0.0, 0.25 - d.depth * 0.04)
+            scored.append(
+                (
+                    score,
+                    {
+                        "dir_id": d.dir_id,
+                        "name": d.name,
+                        "path": d.path,
+                        "is_project": d.is_project,
+                        "project_root": d.project_root,
+                        "role_tag": d.role_tag or ("project-root" if d.is_project else "directory"),
+                        "summary": d.project_summary,
+                        "sample_files": list(d.sample_files[:10]),
+                        "matched_reasons": reasons[:4],
+                        "related_events": rel_evs,
+                        "dir_mtime_ns": d.dir_mtime_ns,
+                        "updated_at": d.updated_at,
+                        "score": round(score, 3),
+                    },
+                )
+            )
+
+        scored.sort(key=lambda x: (-x[0], x[1]["path"].lower()))
+        lim = max(1, min(int(top_k or 8), 25))
+        return {
+            "query": q_clean,
+            "total_tracked_dirs": len(dirs),
+            "matches": [item for _, item in scored[:lim]],
+            "drift": drift,
+        }
+
+    def build_directory_tree(
+        self,
+        *,
+        target: str | None = None,
+        max_depth: int = 3,
+        max_dirs: int = 60,
+        include_files: bool = True,
+        check_drift: bool = True,
+        force_check: bool = False,
+    ) -> dict[str, Any]:
+        """Render a compact token-budgeted indented directory map (Tree-as-a-Map) with drift freshness check."""
+        drift = (
+            self.ensure_directory_freshness(ttl_seconds=0.0 if force_check else 5.0, force=force_check)
+            if check_drift
+            else {"checked": False, "drift_detected": False, "rescanned": False}
+        )
+        all_dirs = self.container.directory_store.list_directories(only_existing=True)
+        if not all_dirs:
+            return {
+                "target": target,
+                "max_depth": max_depth,
+                "shown_dirs": 0,
+                "total_dirs": 0,
+                "truncated": False,
+                "tree_text": "(当前尚无已监听的工作区目录)",
+                "drift": drift,
+            }
+
+        # Resolve optional target (project name, directory name, or path)
+        roots: list[Any] = []
+        if target and target.strip():
+            resolved = self.container.directory.resolve_path(target.strip())
+            if resolved is not None:
+                roots = [resolved]
+            else:
+                t_low = target.strip().lower()
+                roots = [d for d in all_dirs if d.name.lower() == t_low or t_low in d.path.lower()][:2]
+        else:
+            roots = [d for d in all_dirs if d.parent_path is None]
+            if not roots:
+                min_d = min(d.depth for d in all_dirs)
+                roots = [d for d in all_dirs if d.depth == min_d]
+
+        if not roots:
+            return {
+                "target": target,
+                "max_depth": max_depth,
+                "shown_dirs": 0,
+                "total_dirs": len(all_dirs),
+                "truncated": False,
+                "tree_text": f"(未在已监听工作区中找到匹配目录: {target})",
+                "drift": drift,
+            }
+
+        children_by_parent: dict[str, list[Any]] = {}
+        for d in all_dirs:
+            if d.parent_path:
+                children_by_parent.setdefault(d.parent_path, []).append(d)
+        for ch_list in children_by_parent.values():
+            ch_list.sort(key=lambda x: (-int(x.is_project), x.name.lower()))
+
+        depth_cap = max(0, min(int(max_depth), 8))
+        dir_cap = max(5, min(int(max_dirs), 200))
+        lines: list[str] = []
+        shown = 0
+        truncated = False
+
+        def _render(node: Any, rel_depth: int) -> None:
+            nonlocal shown, truncated
+            if shown >= dir_cap:
+                truncated = True
+                return
+            shown += 1
+            indent = "  " * rel_depth
+            role = node.role_tag or ("project-root" if node.is_project else "directory")
+            badge = f"[project:{','.join(node.project_markers[:2])}]" if node.is_project else (f"[{role}]" if role and role != "directory" else "")
+            header = f"{indent}- {node.name}/" + (f" {badge}" if badge else "")
+            if rel_depth == 0:
+                header += f"  ({node.path})"
+            if include_files and node.sample_files:
+                preview = ", ".join(node.sample_files[:6])
+                more = f" +{len(node.sample_files) - 6}" if len(node.sample_files) > 6 else ""
+                header += f"  | files: {preview}{more}"
+            lines.append(header)
+            if node.is_project and node.project_summary:
+                lines.append(f"{indent}  # {node.project_summary[:140]}")
+
+            kids = children_by_parent.get(node.path, [])
+            if kids and rel_depth >= depth_cap:
+                lines.append(f"{indent}  ... ({len(kids)} 个子目录已折叠，可增大 max_depth 查看)")
+                truncated = True
+                return
+            for child in kids:
+                if shown >= dir_cap:
+                    truncated = True
+                    lines.append(f"{indent}  ... (已达显示上限 max_dirs={dir_cap})")
+                    return
+                _render(child, rel_depth + 1)
+
+        def _count_subtree(node: Any) -> int:
+            return 1 + sum(_count_subtree(ch) for ch in children_by_parent.get(node.path, []))
+
+        subtree_total = sum(_count_subtree(r) for r in roots)
+        for r in roots:
+            _render(r, 0)
+
+        return {
+            "target": target,
+            "roots": [r.path for r in roots],
+            "max_depth": depth_cap,
+            "shown_dirs": shown,
+            "total_dirs": subtree_total,
+            "total_tracked_dirs": len(all_dirs),
+            "truncated": truncated,
+            "tree_text": "\n".join(lines),
+            "drift": drift,
+        }
 
     def list_workspace_directories(self, limit: int = 20) -> list[dict[str, Any]]:
         """Return active tracked workspace directories that carry notable files or summaries."""
@@ -674,6 +1020,20 @@ class DshMemGraphPlugin:
                 metrics={"session_id": session_id, "cwd": cwd, "top_k": top_k, "hydrate": hydrate},
             )
             result = self.container.retrieval.query(ctx)
+            # Annotate stale_paths on hits whose referenced absolute paths no longer exist on disk
+            for hit in result.hits:
+                stale: list[str] = []
+                for rp in hit.related_paths:
+                    raw_p = str(rp or "").strip()
+                    if not raw_p:
+                        continue
+                    try:
+                        p_obj = Path(raw_p)
+                        if p_obj.is_absolute() and not p_obj.exists():
+                            stale.append(raw_p)
+                    except OSError:
+                        continue
+                hit.stale_paths = stale
             hub.update_stage(
                 run_id,
                 "q_output",

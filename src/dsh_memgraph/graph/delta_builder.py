@@ -164,6 +164,9 @@ class OnlineDeltaGraphBuilder:
                         "root_path": entry.root_path,
                         "is_project": entry.is_project,
                         "project_root": entry.project_root,
+                        "role_tag": entry.role_tag,
+                        "dir_mtime_ns": entry.dir_mtime_ns,
+                        "content_fingerprint": entry.content_fingerprint,
                         "summary": dir_summary,
                         "sample_files": sample_files,
                         "depth": entry.depth,
@@ -172,7 +175,7 @@ class OnlineDeltaGraphBuilder:
                 self.graph_store.upsert_node(dir_node)
                 self._index_node(
                     dir_node,
-                    body=f"directory {entry.name} {entry.path} {dir_summary} {' '.join(sample_files)}",
+                    body=f"directory {entry.name} {entry.role_tag} {entry.path} {dir_summary} {' '.join(sample_files)}",
                 )
 
                 # Refresh structural parent/project edges for this directory

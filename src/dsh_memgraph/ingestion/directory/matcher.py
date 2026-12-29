@@ -207,3 +207,178 @@ def collect_notable_files(
 
     scored.sort(key=lambda x: (x[0], x[1].lower()))
     return [name for _, name in scored[:limit]]
+
+
+_MANIFEST_AND_DOC_FILENAMES: frozenset[str] = frozenset(
+    {
+        "readme.md",
+        "readme.txt",
+        "readme.rst",
+        "package.json",
+        "pyproject.toml",
+        "setup.py",
+        "cargo.toml",
+        "go.mod",
+        "pom.xml",
+        "build.gradle",
+        "makefile",
+        "cmakelists.txt",
+        "meson.build",
+        ".dsh-project",
+    }
+)
+
+_ROLE_BY_DIR_NAME: dict[str, str] = {
+    "src": "source",
+    "lib": "source",
+    "pkg": "source",
+    "internal": "source",
+    "core": "source",
+    "domain": "domain",
+    "app": "application",
+    "services": "services",
+    "service": "services",
+    "adapters": "adapters",
+    "adapter": "adapters",
+    "transport": "transport",
+    "api": "api",
+    "routes": "api",
+    "controllers": "api",
+    "client": "ui",
+    "ui": "ui",
+    "web": "ui",
+    "frontend": "ui",
+    "components": "ui",
+    "pages": "ui",
+    "views": "ui",
+    "test": "tests",
+    "tests": "tests",
+    "spec": "tests",
+    "__tests__": "tests",
+    "docs": "docs",
+    "doc": "docs",
+    "scripts": "scripts",
+    "bin": "scripts",
+    "tools": "scripts",
+    "config": "config",
+    "configs": "config",
+    "settings": "config",
+    "examples": "examples",
+    "samples": "examples",
+    "integrations": "integrations",
+    "plugins": "integrations",
+    "storage": "storage",
+    "db": "storage",
+    "migrations": "storage",
+    "retrieval": "retrieval",
+    "graph": "graph",
+    "ingestion": "ingestion",
+    "watcher": "watcher",
+    "assets": "assets",
+    "static": "assets",
+    "public": "assets",
+}
+
+
+def infer_directory_role(
+    name: str,
+    *,
+    is_project: bool = False,
+    depth: int = 0,
+    sample_files: list[str] | None = None,
+) -> str:
+    """Zero-dependency rule-based semantic role label for quick agent navigation."""
+    if is_project:
+        return "project-root"
+    low = (name or "").strip().lower()
+    if low in _ROLE_BY_DIR_NAME:
+        return _ROLE_BY_DIR_NAME[low]
+    if depth == 0:
+        return "workspace-root"
+    files = sample_files or []
+    if files:
+        exts = {Path(f).suffix.lower() for f in files}
+        if exts.issubset({".md", ".txt", ".rst"}):
+            return "docs"
+        if any(Path(f).name.lower().startswith("test_") or Path(f).name.lower().endswith("_test.py") for f in files):
+            return "tests"
+        if exts & {".ps1", ".sh", ".bat", ".cmd"}:
+            return "scripts"
+    return "directory"
+
+
+def compute_directory_fingerprint(
+    directory: Path,
+    ignore_patterns: list[str],
+    *,
+    child_dir_names: list[str] | None = None,
+) -> tuple[int, str]:
+    """Compute a fast, cross-platform Stat-Merkle fingerprint using os.scandir().
+
+    Unlike checking only a folder's st_mtime (unreliable on Windows NTFS for in-place
+    file edits and non-recursive across subtrees), this hashes:
+    1. Directory's own st_mtime_ns;
+    2. Sorted non-ignored direct child directory names;
+    3. Sorted non-ignored direct file entries with (name, mtime_ns, size) for manifests/READMEs
+       and (name, size) for regular files (plus full mtime_ns for small directory sets);
+    4. .git/HEAD and .git/index (mtime_ns, size) when present to catch out-of-band Git ops.
+    """
+    try:
+        dir_mtime_ns = int(directory.stat().st_mtime_ns)
+    except OSError:
+        dir_mtime_ns = 0
+
+    h = hashlib.sha1()
+    h.update(f"d:{dir_mtime_ns}\n".encode("utf-8"))
+
+    sub_dirs: list[str] = []
+    file_sigs: list[str] = []
+    has_git = False
+
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                name = entry.name
+                if name == ".git":
+                    has_git = True
+                    continue
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_dir:
+                    if not should_ignore_name(name, ignore_patterns):
+                        sub_dirs.append(name)
+                    continue
+                if name.startswith(".") or should_ignore_name(name, ignore_patterns):
+                    continue
+                ext = Path(name).suffix.lower()
+                if ext in _SKIP_SAMPLE_EXTENSIONS:
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                    # Capture exact mtime_ns + size for every direct non-ignored file
+                    # (os.scandir on Windows gets this for free from FindFirstFile/FindNextFile!)
+                    file_sigs.append(f"{name}|{st.st_mtime_ns}|{st.st_size}")
+                except OSError:
+                    file_sigs.append(f"{name}|0|0")
+    except OSError:
+        pass
+
+    effective_subdirs = sorted(child_dir_names) if child_dir_names is not None else sorted(sub_dirs)
+    for dname in effective_subdirs:
+        h.update(f"sub:{dname}\n".encode("utf-8"))
+    for fsig in sorted(file_sigs):
+        h.update(f"f:{fsig}\n".encode("utf-8"))
+
+    if has_git:
+        git_dir = directory / ".git"
+        for gfile in ("HEAD", "index"):
+            gp = git_dir / gfile
+            try:
+                gst = gp.stat()
+                h.update(f"git:{gfile}|{gst.st_mtime_ns}|{gst.st_size}\n".encode("utf-8"))
+            except OSError:
+                continue
+
+    return dir_mtime_ns, h.hexdigest()[:16]

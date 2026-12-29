@@ -26,9 +26,10 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
                     dir_id, path, name, parent_path, root_path,
                     is_project, project_root, project_markers_json,
                     project_summary, sample_files_json,
+                    role_tag, dir_mtime_ns, content_fingerprint,
                     depth, inode, exists_flag, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(dir_id) DO UPDATE SET
                     path = excluded.path,
                     name = excluded.name,
@@ -39,6 +40,9 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
                     project_markers_json = excluded.project_markers_json,
                     project_summary = excluded.project_summary,
                     sample_files_json = excluded.sample_files_json,
+                    role_tag = excluded.role_tag,
+                    dir_mtime_ns = excluded.dir_mtime_ns,
+                    content_fingerprint = excluded.content_fingerprint,
                     depth = excluded.depth,
                     inode = excluded.inode,
                     exists_flag = excluded.exists_flag,
@@ -55,6 +59,9 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
                     json.dumps(node.project_markers, ensure_ascii=False),
                     node.project_summary or "",
                     json.dumps(node.sample_files or [], ensure_ascii=False),
+                    node.role_tag or "",
+                    int(node.dir_mtime_ns or 0),
+                    node.content_fingerprint or "",
                     node.depth,
                     node.inode,
                     1 if node.exists else 0,
@@ -156,6 +163,9 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
             project_markers=json.loads(row["project_markers_json"]),
             project_summary=str(row["project_summary"] or "") if "project_summary" in keys else "",
             sample_files=sample_files,
+            role_tag=str(row["role_tag"] or "") if "role_tag" in keys else "",
+            dir_mtime_ns=int(row["dir_mtime_ns"] or 0) if "dir_mtime_ns" in keys else 0,
+            content_fingerprint=str(row["content_fingerprint"] or "") if "content_fingerprint" in keys else "",
             depth=int(row["depth"]),
             inode=row["inode"],
             exists=bool(row["exists_flag"]),

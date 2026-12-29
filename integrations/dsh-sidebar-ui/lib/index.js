@@ -606,6 +606,9 @@ export function formatFastPathMemoryBlock(queryRes, { preferences = [], coverage
     if (Array.isArray(h.process_steps) && h.process_steps.length > 0) {
       extraParts.push(`   - 过程/参数: ${h.process_steps.slice(0, 2).map((x) => String(x).slice(0, 110)).join('；')}`);
     }
+    if (Array.isArray(h.stale_paths) && h.stale_paths.length > 0) {
+      extraParts.push(`   - [路径已变更/失效]: ${h.stale_paths.slice(0, 3).join(', ')}（请勿按旧路径直接操作，可用 memory_locate_dir 重新定位）`);
+    }
     const baseLine = `${idx + 1}. [${meta}] ${h.title}: ${summary}${idTag}${prov}`;
     return extraParts.length ? `${baseLine}\n${extraParts.join('\n')}` : baseLine;
   };
@@ -996,6 +999,57 @@ const TOOL_SPECS = [
         return { status: res.status, data: out };
       }
       return res;
+    },
+  },
+  {
+    name: 'memory_locate_dir',
+    description:
+      'Locate directories across all tracked workspaces and projects by natural-language query, project name, filename, role, or past task. Automatically detects out-of-band external filesystem modifications (mtime + Stat-Merkle fingerprint) and incrementally rescans drifted roots before returning results.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['query'],
+      properties: {
+        query: { type: 'string', description: 'Directory name, filename, topic, or past task keyword to locate' },
+        project: { type: 'string', description: 'Optional project name/path filter' },
+        top_k: { type: 'integer', minimum: 1, maximum: 25, description: 'Max candidate directories to return (default 8)' },
+        force_check: { type: 'boolean', description: 'Force immediate out-of-band drift check bypassing 5s TTL' },
+      },
+    },
+    async invoke(daemonUrl, args, exec) {
+      const qs = new URLSearchParams({
+        q: String(args?.query || ''),
+        top_k: String(args?.top_k ?? 8),
+      });
+      if (args?.project) qs.set('project', String(args.project));
+      if (args?.force_check) qs.set('force_check', '1');
+      return callDaemonJson(daemonUrl, 'GET', `/directories/locate?${qs.toString()}`, { signal: exec?.signal });
+    },
+  },
+  {
+    name: 'memory_dir_tree',
+    description:
+      'Build a compact indented directory map (Tree-as-a-Map) for a project or all tracked workspaces with semantic role tags and notable files. Automatically checks for out-of-band external modifications and rescans drifted subtrees so the map always matches disk reality.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        target: { type: 'string', description: 'Optional project name, directory name, or path root (omit for all workspaces)' },
+        max_depth: { type: 'integer', minimum: 0, maximum: 8, description: 'Max tree depth (default 3)' },
+        max_dirs: { type: 'integer', minimum: 5, maximum: 200, description: 'Max directories shown to cap token budget (default 60)' },
+        include_files: { type: 'boolean', description: 'Include representative filenames inline (default true)' },
+        force_check: { type: 'boolean', description: 'Force immediate out-of-band drift check bypassing 5s TTL' },
+      },
+    },
+    async invoke(daemonUrl, args, exec) {
+      const qs = new URLSearchParams({
+        max_depth: String(args?.max_depth ?? 3),
+        max_dirs: String(args?.max_dirs ?? 60),
+        include_files: args?.include_files === false ? '0' : '1',
+      });
+      if (args?.target) qs.set('target', String(args.target));
+      if (args?.force_check) qs.set('force_check', '1');
+      return callDaemonJson(daemonUrl, 'GET', `/directories/tree?${qs.toString()}`, { signal: exec?.signal });
     },
   },
   {
@@ -1497,6 +1551,9 @@ export function apply(ctx, config = {}) {
       '/token-usage/record',
       '/token-usage/reset',
       '/projects',
+      '/directories/locate',
+      '/directories/tree',
+      '/directories/check-drift',
       '/preferences',
       '/recall-audit',
       '/bundle/export',

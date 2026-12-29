@@ -264,6 +264,9 @@ class DirectoryNode:
     project_markers: list[str] = field(default_factory=list)
     project_summary: str = ""
     sample_files: list[str] = field(default_factory=list)
+    role_tag: str = ""
+    dir_mtime_ns: int = 0
+    content_fingerprint: str = ""
     depth: int = 0
     inode: str | None = None
     exists: bool = True
@@ -503,6 +506,7 @@ class RetrievalHit:
     pitfalls: list[str] = field(default_factory=list)
     process_steps: list[str] = field(default_factory=list)
     related_paths: list[str] = field(default_factory=list)
+    stale_paths: list[str] = field(default_factory=list)
     related_nodes: list[dict[str, Any]] = field(default_factory=list)
     provenance: list[ProvenancePointer] = field(default_factory=list)
     hydrated_snippets: list[dict[str, Any]] = field(default_factory=list)
@@ -526,6 +530,7 @@ class RetrievalHit:
             "pitfalls": list(self.pitfalls),
             "process_steps": list(self.process_steps),
             "related_paths": list(self.related_paths),
+            "stale_paths": list(self.stale_paths),
             "related_nodes": list(self.related_nodes),
             "provenance": [p.to_dict() for p in self.provenance],
             "hydrated_snippets": list(self.hydrated_snippets),

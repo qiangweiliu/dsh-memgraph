@@ -82,6 +82,41 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "memory_locate_dir",
+        "description": (
+            "Locate directories across all tracked workspaces/projects by natural-language query, filename, "
+            "role, or historical task. Automatically detects out-of-band external filesystem modifications "
+            "via Stat-Merkle fingerprints and rescans drifted roots before returning results."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "project": {"type": "string"},
+                "top_k": {"type": "integer", "default": 8},
+                "force_check": {"type": "boolean", "default": False},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "memory_dir_tree",
+        "description": (
+            "Build a compact indented directory map (Tree-as-a-Map) with semantic role tags and notable files, "
+            "automatically checking for out-of-band external modifications before rendering."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string"},
+                "max_depth": {"type": "integer", "default": 3},
+                "max_dirs": {"type": "integer", "default": 60},
+                "include_files": {"type": "boolean", "default": True},
+                "force_check": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
         "name": "memory_graph_stats",
         "description": "Return bi-temporal graph statistics and optional Mermaid diagram.",
         "inputSchema": {
@@ -285,6 +320,31 @@ class StdioMCPServer:
                 return self._http_request("GET", f"/days?{qs}", session_id=session_id, request_id=request_id)
             return self._http_request("GET", "/days", session_id=session_id, request_id=request_id)
 
+        if name == "memory_locate_dir":
+            params: dict[str, Any] = {
+                "q": str(args.get("query", "")),
+                "top_k": int(args.get("top_k", 8)),
+            }
+            if args.get("project"):
+                params["project"] = str(args["project"])
+            if args.get("force_check"):
+                params["force_check"] = "1"
+            qs = urllib.parse.urlencode(params)
+            return self._http_request("GET", f"/directories/locate?{qs}", session_id=session_id, request_id=request_id)
+
+        if name == "memory_dir_tree":
+            params = {
+                "max_depth": int(args.get("max_depth", 3)),
+                "max_dirs": int(args.get("max_dirs", 60)),
+                "include_files": "0" if args.get("include_files") is False else "1",
+            }
+            if args.get("target"):
+                params["target"] = str(args["target"])
+            if args.get("force_check"):
+                params["force_check"] = "1"
+            qs = urllib.parse.urlencode(params)
+            return self._http_request("GET", f"/directories/tree?{qs}", session_id=session_id, request_id=request_id)
+
         if name == "memory_graph_stats":
             result: dict[str, Any] = {
                 "stats": self._http_request("GET", "/stats", session_id=session_id, request_id=request_id)
@@ -351,6 +411,25 @@ class StdioMCPServer:
                 ds = self.plugin.get_day(str(day))
                 return ds.to_dict() if ds else {"found": False, "day": day}
             return [d.to_dict() for d in self.plugin.list_days()]
+        if name == "memory_locate_dir":
+            cancel_token.raise_if_cancelled("locate_dir", policy="immediate_abort")
+            return self.plugin.locate_directories(
+                query=str(args.get("query", "")),
+                project=args.get("project"),
+                top_k=int(args.get("top_k", 8)),
+                check_drift=True,
+                force_check=bool(args.get("force_check", False)),
+            )
+        if name == "memory_dir_tree":
+            cancel_token.raise_if_cancelled("dir_tree", policy="immediate_abort")
+            return self.plugin.build_directory_tree(
+                target=args.get("target"),
+                max_depth=int(args.get("max_depth", 3)),
+                max_dirs=int(args.get("max_dirs", 60)),
+                include_files=bool(args.get("include_files", True)),
+                check_drift=True,
+                force_check=bool(args.get("force_check", False)),
+            )
         if name == "memory_graph_stats":
             cancel_token.raise_if_cancelled("stats", policy="immediate_abort")
             payload: dict[str, Any] = {"stats": self.plugin.get_stats()}

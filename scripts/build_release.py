@@ -150,7 +150,7 @@ def _offline_install_guide(version: str) -> str:
 本压缩包为 **100% 离线自包含安装包**（无需访问 PyPI 或 npm 仓库），已内置：
 - `src/dsh_memgraph/`：纯 Python 标准库核心源码（零强制第三方依赖）
 - `dsh_memgraph-{version}-py3-none-any.whl`：纯 Python Wheel 安装包（可离线 `pip install --no-index --no-deps`）
-- `integrations/dsh-sidebar-ui/`：DeepSeek Harness (dsh) 原生插件（9 个工具 + 27 个代理路由 + 实时执行流与 3D 关系图谱侧栏 UI）
+- `integrations/dsh-sidebar-ui/`：DeepSeek Harness (dsh) 原生插件（11 个工具 + 30 个代理路由 + 实时执行流与 3D 关系图谱侧栏 UI）
 - `scripts/install-offline.ps1`（Windows 一键安装）与 `scripts/install-offline.sh`（Linux/macOS 一键安装）
 
 ## 环境要求
@@ -281,11 +281,11 @@ def main() -> int:
         f"## dsh-memgraph v{version} — 离线安装包\n\n"
         "基于 **六边形架构（Ports & Adapters）+ CQRS 三通道分离 + 双时态知识图谱** 的 DeepSeek Harness (`dsh`) 全局记忆插件。"
         "纯 Python 3.10+ 标准库与 SQLite（WAL + 原生 FTS5 + 本地双语向量表），**零强制外部依赖，支持 100% 离线安装运行**。\n\n"
-        "### 核心特性（v0.2.3 冷启动防误判 + 非标准项目感知 + 3D 关系图谱）\n"
-        "- **升级 L1B 非标准项目与工作区文件感知**：扩展项目识别（支持 `*.sln`/`*.csproj`/`*.vcxproj` 与独立目录 `readme+code` 启发式识别），自动排除 `.dsh-tmp` 临时目录，为每个活跃目录持久化代表文件清单（`sample_files`）与 README/文件摘要，并写入 FTS5 与本地向量索引。\n"
-        "- **冷启动覆盖边界警示与 `memory_days` 结构拆分**：彻底消除“空图谱被误判为本机无开发记录”的过早截断问题；`memory_days` 清晰区分 `days`（实质事件日）与 `filtered_only_days`（仅测试/元查询过滤日），并在冷启动时透出 `workspace_directories` 与 `coverage_warning`，`POST /push-context` 支持零辅助模型开销的冷启动工作区概览注入。\n"
-        "- **100% 离线 3D 关系图谱副页面 & 弹窗布局修复**：顶栏一键切换「执行流程｜3D 关系图谱」（零外部 CDN、纯原生 Canvas2D 真 3D 力导向引擎），支持旋转/缩放/平移/点击聚焦一跳邻域/双击飞近/原文回查；修复 Electron 弹窗 iframe 高度塌陷并打通「停靠右侧栏 / 切回弹窗」切换。\n"
-        "- **零手动依赖安装**：自动复用 DeepSeek Harness 内置 Python 3.12 与 Node v24 原生 `zlib.zstdDecompressSync`（免装 `zstandard`），完整 `dsh_memgraph` 后端内置于 `dsh-sidebar-ui` 插件包内，**单文件 `.tgz` 即可 100% 离线零依赖运行**。\n"
+        "### 核心特性（v0.2.4 目录定位与紧凑树 + 脱离 Agent 外部修改自动重扫）\n"
+        "- **新增轻量目录定位与紧凑目录树工具**：新增 `memory_locate_dir`（跨工作区语义定位，融合目录名、代表文件、README 摘要、语义角色、FTS5/本地向量与 L2 历史事件关联）与 `memory_dir_tree`（按 `max_depth`/`max_dirs` 严格控 Token 输出缩进 Tree-as-a-Map），帮助 Agent 一步定位目录而不必盲目多轮翻盘。\n"
+        "- **脱离 Agent 外部修改检测与陈旧路径护栏**：L1B 基于 `os.scandir()` 持久化目录 `dir_mtime_ns` 与 Stat-Merkle `content_fingerprint`（覆盖子目录、文件元数据及 `.git/HEAD` 与 `.git/index`，绕开 Windows NTFS 目录 `mtime` 不递归冒泡与原地改文件不刷新的局限）；查询/定位前带 5 秒 TTL 惰性校验，发现外部漂移即自动局部增量重扫，并对已删除历史路径自动标注 `stale_paths` 防止误导 Agent。\n"
+        "- **冷启动防误判 + 非标准项目感知**：扩展 `readme+code` 与 `*.sln`/`*.csproj`/`*.vcxproj` 项目识别，排除 `.dsh-tmp`，拆分 `memory_days` 实质日与过滤空日，冷启动时自动透出 `workspace_directories` 与 `coverage_warning`。\n"
+        "- **100% 离线 3D 关系图谱 & 零手动依赖**：内置纯 Canvas2D 真 3D 力导向图谱副页面，自动复用 DSH 内置 Python 3.12 与 Node v24 原生 zstd 解压桥接，**单文件 `.tgz` 即可 100% 离线零依赖运行**。\n"
         "- **四层职责清晰收敛**：L1A 事件级总结（精确到 `HH:MM`、`pitfalls` 踩坑记录、`process_steps` 排查/参数过程、隐式偏好与负向纠偏自动提权）"
         "+ L1B 实时目录/项目拓扑（自动排除自身 `data/` 目录）+ L2 双时态全局/局部图谱（含只读 Git 提交里程碑桥接）"
         "+ L4 两级裁决与三路 RRF（`PPR + FTS5 + 256 维本地双语特征向量`）。\n"

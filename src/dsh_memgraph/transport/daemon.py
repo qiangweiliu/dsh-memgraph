@@ -159,19 +159,56 @@ class LocalHTTPDaemon:
                             ),
                         )
                     elif parsed.path == "/health":
-                        self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.2.3"})
+                        self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.2.4"})
                     elif parsed.path == "/settings":
                         self._send_json(HTTPStatus.OK, plugin.get_settings())
                     elif parsed.path == "/token-usage":
                         self._send_json(HTTPStatus.OK, plugin.get_token_usage())
                     elif parsed.path == "/projects":
+                        drift = plugin.ensure_directory_freshness(ttl_seconds=5.0)
                         self._send_json(
                             HTTPStatus.OK,
                             {
                                 "projects": plugin.list_projects(),
                                 "workspace_directories": plugin.list_workspace_directories(),
                                 "coverage": plugin.get_coverage_summary(),
+                                "drift": drift,
                             },
+                        )
+                    elif parsed.path == "/directories/locate":
+                        q = qs.get("q", [""])[0]
+                        proj = qs.get("project", [None])[0]
+                        top_k = int(qs.get("top_k", ["8"])[0])
+                        force_raw = str(qs.get("force_check", ["0"])[0]).strip().lower()
+                        force_check = force_raw in {"1", "true", "yes"}
+                        self._send_json(
+                            HTTPStatus.OK,
+                            plugin.locate_directories(
+                                q,
+                                project=proj,
+                                top_k=top_k,
+                                check_drift=True,
+                                force_check=force_check,
+                            ),
+                        )
+                    elif parsed.path == "/directories/tree":
+                        target = qs.get("target", [None])[0]
+                        max_depth = int(qs.get("max_depth", ["3"])[0])
+                        max_dirs = int(qs.get("max_dirs", ["60"])[0])
+                        inc_f_raw = str(qs.get("include_files", ["1"])[0]).strip().lower()
+                        include_files = inc_f_raw not in {"0", "false", "no"}
+                        force_raw = str(qs.get("force_check", ["0"])[0]).strip().lower()
+                        force_check = force_raw in {"1", "true", "yes"}
+                        self._send_json(
+                            HTTPStatus.OK,
+                            plugin.build_directory_tree(
+                                target=target,
+                                max_depth=max_depth,
+                                max_dirs=max_dirs,
+                                include_files=include_files,
+                                check_drift=True,
+                                force_check=force_check,
+                            ),
                         )
                     elif parsed.path == "/preferences":
                         self._send_json(HTTPStatus.OK, {"preferences": plugin.list_preferences()})
@@ -318,6 +355,13 @@ class LocalHTTPDaemon:
                     elif parsed.path == "/watch-roots/register":
                         res = plugin.register_watch_root(str(body.get("path") or ""))
                         self._send_json(HTTPStatus.OK, res)
+                    elif parsed.path == "/directories/check-drift":
+                        force_flag = bool(body.get("force", True))
+                        ttl = float(body.get("ttl_seconds", 0.0 if force_flag else 5.0))
+                        self._send_json(
+                            HTTPStatus.OK,
+                            plugin.ensure_directory_freshness(ttl_seconds=ttl, force=force_flag),
+                        )
                     elif parsed.path == "/bundle/import":
                         if "bundle" in body and isinstance(body["bundle"], dict):
                             res = plugin.import_portable_bundle(body["bundle"])
@@ -327,6 +371,7 @@ class LocalHTTPDaemon:
                             raise ValueError("Provide either 'path' or 'bundle' JSON object")
                         self._send_json(HTTPStatus.OK, res)
                     elif parsed.path == "/push-context":
+                        drift = plugin.ensure_directory_freshness(ttl_seconds=5.0)
                         res = plugin.query(
                             query=str(body["query"]),
                             session_id=session_id,
@@ -397,6 +442,7 @@ class LocalHTTPDaemon:
                                 "workspace_directories": plugin.list_workspace_directories()[:12],
                                 "preferences": plugin.list_preferences()[:12],
                                 "coverage": coverage,
+                                "drift": drift,
                             },
                         )
                     elif parsed.path == "/query":
