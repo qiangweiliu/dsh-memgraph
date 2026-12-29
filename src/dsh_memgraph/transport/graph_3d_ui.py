@@ -1,4 +1,5 @@
-"""L5B: 100% Offline, Zero-CDN Interactive 3D Knowledge Graph Sub-page (Canvas2D 3D Force Engine)."""
+"""L5B: 100% Offline, Zero-CDN Cyber-Grid 3D Knowledge Graph Sub-page
+(Supersampled HiDPI Canvas2D + Vertical Holo Drop-Pillars + Native ClearType Chamfered Holo Cards)."""
 
 from __future__ import annotations
 
@@ -32,7 +33,7 @@ GRAPH_3D_CSS = r"""
 
   .main.view-hidden, .graph3d-pane.view-hidden { display: none !important; }
 
-  /* 3D Relationship Graph Sub-Page (Unified Charcoal Aesthetic) */
+  /* 3D Relationship Graph Sub-Page (Cyber Spatial Grid + Chamfered Holo Cards) */
   .graph3d-pane {
     display: grid; grid-template-columns: 1fr 330px;
     flex: 1 1 0%; min-height: 0; overflow: hidden;
@@ -44,35 +45,101 @@ GRAPH_3D_CSS = r"""
 
   .g3d-stage {
     position: relative; min-height: 0; min-width: 0; overflow: hidden;
-    background-color: var(--bg-base);
-    background-image:
-      radial-gradient(ellipse 68% 58% at 50% 48%, rgba(var(--accent-rgb), 0.11), transparent 72%),
-      radial-gradient(circle at 20% 80%, rgba(182, 125, 255, 0.06), transparent 52%);
+    background: #0d0e12;
     border-right: 1px solid var(--hairline);
     user-select: none;
   }
   #graph3dCanvas {
     position: absolute; inset: 0; width: 100%; height: 100%;
-    display: block; cursor: grab;
+    display: block; cursor: grab; z-index: 1;
   }
   #graph3dCanvas.dragging { cursor: grabbing; }
   #graph3dCanvas.hovering { cursor: pointer; }
 
+  /* Sci-Fi Frame Corner Brackets */
+  .g3d-corner {
+    position: absolute; width: 13px; height: 13px; pointer-events: none; z-index: 5;
+    border-color: rgba(91, 155, 255, 0.45);
+  }
+  .g3d-corner.tl { top: 8px; left: 8px; border-top: 1.5px solid; border-left: 1.5px solid; }
+  .g3d-corner.tr { top: 8px; right: 8px; border-top: 1.5px solid; border-right: 1.5px solid; }
+  .g3d-corner.bl { bottom: 8px; left: 8px; border-bottom: 1.5px solid; border-left: 1.5px solid; }
+  .g3d-corner.br { bottom: 8px; right: 8px; border-bottom: 1.5px solid; border-right: 1.5px solid; }
+
+  /* Native ClearType DOM Projection Layer (Three.js CSS2DRenderer Pattern) */
+  .g3d-dom-layer {
+    position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 2;
+  }
+  .g3d-holo-card {
+    position: absolute; left: 0; top: 0;
+    display: inline-flex; flex-direction: column; gap: 2px;
+    padding: 5px 10px 6px 9px;
+    background: rgba(15, 18, 26, 0.88);
+    border: 1px solid rgba(91, 155, 255, 0.34);
+    border-left-width: 2.5px;
+    clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 8px 100%, 0 calc(100% - 8px));
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.68);
+    white-space: nowrap; pointer-events: auto; cursor: pointer;
+    transition: background 0.16s ease, box-shadow 0.16s ease;
+    will-change: transform, opacity;
+  }
+  .g3d-holo-card:hover {
+    background: rgba(20, 26, 38, 0.95);
+    box-shadow: 0 0 14px rgba(91, 155, 255, 0.24), 0 8px 22px rgba(0, 0, 0, 0.76);
+  }
+  .g3d-holo-card.active {
+    background: rgba(20, 28, 44, 0.96);
+    box-shadow: 0 0 20px rgba(91, 155, 255, 0.32), 0 8px 24px rgba(0, 0, 0, 0.82);
+  }
+  .g3d-holo-card.matched {
+    box-shadow: 0 0 18px rgba(66, 217, 168, 0.38), 0 8px 22px rgba(0, 0, 0, 0.78);
+  }
+  .g3d-holo-top { display: flex; align-items: center; gap: 6px; }
+  .g3d-holo-code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 9px; font-weight: 700; letter-spacing: 0.06em;
+  }
+  .g3d-holo-title {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 12px; font-weight: 600; color: #f8fafc; line-height: 1.2;
+    max-width: 175px; overflow: hidden; text-overflow: ellipsis;
+  }
+  .g3d-holo-sub {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 9.5px; color: rgba(186, 204, 232, 0.56); line-height: 1.15;
+    max-width: 185px; overflow: hidden; text-overflow: ellipsis;
+  }
+
+  .g3d-sat-label {
+    position: absolute; left: 0; top: 0;
+    display: inline-flex; align-items: center; gap: 4px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 11px; font-weight: 500; color: rgba(232, 240, 255, 0.88);
+    white-space: nowrap; pointer-events: none;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.96);
+    will-change: transform, opacity;
+  }
+  .g3d-sat-tag {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 8.5px; font-weight: 700; padding: 0.5px 3.5px; border-radius: 3px;
+    border: 1px solid currentColor; line-height: 1.1;
+  }
+
   /* Floating Frosted-Charcoal HUD Overlays */
   .g3d-hud-top {
-    position: absolute; top: 14px; left: 14px; right: 14px; z-index: 4;
+    position: absolute; top: 14px; left: 14px; right: 14px; z-index: 6;
     display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
     pointer-events: none;
   }
   .g3d-hud-panel {
     pointer-events: auto;
-    background: rgba(24, 24, 28, 0.84);
+    background: rgba(16, 18, 24, 0.86);
     backdrop-filter: blur(10px);
     -webkit-backdrop-filter: blur(10px);
-    border: 1px solid var(--hairline-strong);
-    border-radius: 12px;
-    padding: 10px 12px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+    border: 1px solid rgba(91, 155, 255, 0.2);
+    border-radius: 10px;
+    padding: 9px 11px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
   }
   .g3d-controls-panel {
     display: flex; flex-direction: column; gap: 8px; max-width: 540px;
@@ -83,7 +150,7 @@ GRAPH_3D_CSS = r"""
   .g3d-search-wrap { position: relative; flex: 1 1 180px; min-width: 150px; }
   .g3d-search-wrap input {
     padding: 6px 26px 6px 10px; font-size: 12px; border-radius: 8px;
-    background: rgba(19, 19, 22, 0.9);
+    background: rgba(12, 14, 19, 0.92);
   }
   .g3d-search-clear {
     position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
@@ -128,16 +195,26 @@ GRAPH_3D_CSS = r"""
     font-size: 10px; color: var(--text-muted);
   }
 
+  .g3d-right-hud {
+    display: flex; flex-direction: column; align-items: flex-end; gap: 6px;
+  }
   .g3d-stats-pill {
     display: inline-flex; align-items: center; gap: 9px;
-    padding: 7px 12px; font-size: 11.5px; color: var(--text-secondary);
+    padding: 6px 11px; font-size: 11.5px; color: var(--text-secondary);
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     white-space: nowrap;
   }
   .g3d-stats-pill strong { color: var(--accent); font-weight: 600; }
+  .g3d-telemetry {
+    pointer-events: none; text-align: right;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 10px; line-height: 1.45; color: rgba(148, 178, 220, 0.62);
+    padding-right: 4px;
+  }
+  .g3d-telemetry strong { color: #5b9bff; font-weight: 600; }
 
   .g3d-hud-bottom {
-    position: absolute; left: 14px; right: 14px; bottom: 14px; z-index: 4;
+    position: absolute; left: 14px; right: 14px; bottom: 14px; z-index: 6;
     display: flex; align-items: flex-end; justify-content: space-between; gap: 10px;
     pointer-events: none; flex-wrap: wrap;
   }
@@ -162,22 +239,23 @@ GRAPH_3D_CSS = r"""
 
   .g3d-hint {
     pointer-events: none;
-    background: rgba(24, 24, 28, 0.68); border: 1px solid var(--hairline);
-    border-radius: 9px; padding: 6px 10px; font-size: 11px; color: var(--text-muted);
+    background: rgba(16, 18, 24, 0.76); border: 1px solid rgba(91, 155, 255, 0.16);
+    border-radius: 8px; padding: 6px 10px; font-size: 10.5px; color: rgba(164, 188, 222, 0.62);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
 
   .g3d-tooltip {
-    position: absolute; z-index: 6; pointer-events: none; display: none;
-    max-width: 280px; padding: 8px 10px; border-radius: 10px;
-    background: rgba(20, 20, 24, 0.94); border: 1px solid var(--hairline-strong);
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+    position: absolute; z-index: 8; pointer-events: none; display: none;
+    max-width: 290px; padding: 8px 10px; border-radius: 8px;
+    background: rgba(14, 17, 24, 0.95); border: 1px solid rgba(91, 155, 255, 0.36);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
   }
   .g3d-tooltip-head { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-secondary); }
   .g3d-tooltip-title { font-size: 12.5px; font-weight: 600; color: var(--text-primary); margin-top: 3px; word-break: break-word; }
-  .g3d-tooltip-meta { font-size: 10.5px; color: var(--text-muted); margin-top: 3px; }
+  .g3d-tooltip-meta { font-size: 10.5px; color: var(--text-muted); margin-top: 3px; word-break: break-all; }
 
   .g3d-empty {
-    position: absolute; inset: 0; z-index: 3; display: none;
+    position: absolute; inset: 0; z-index: 7; display: none;
     flex-direction: column; align-items: center; justify-content: center; gap: 10px;
     color: var(--text-secondary); text-align: center; padding: 24px;
   }
@@ -261,7 +339,13 @@ GRAPH_3D_CSS = r"""
 GRAPH_3D_HTML = r"""
   <div id="graph3dPane" class="graph3d-pane view-hidden" aria-label="3D 关系图谱空间视图">
     <section id="g3dStage" class="g3d-stage">
+      <span class="g3d-corner tl"></span>
+      <span class="g3d-corner tr"></span>
+      <span class="g3d-corner bl"></span>
+      <span class="g3d-corner br"></span>
+
       <canvas id="graph3dCanvas"></canvas>
+      <div id="g3dDomLayer" class="g3d-dom-layer"></div>
 
       <div class="g3d-hud-top">
         <div class="g3d-hud-panel g3d-controls-panel">
@@ -279,9 +363,16 @@ GRAPH_3D_HTML = r"""
           <div id="g3dTypeChips" class="g3d-type-chips"></div>
         </div>
 
-        <div class="g3d-hud-panel g3d-stats-pill" id="g3dStatsPill">
-          <span>节点 <strong id="g3dNodeCount">0</strong></span>
-          <span>关系 <strong id="g3dEdgeCount">0</strong></span>
+        <div class="g3d-right-hud">
+          <div class="g3d-hud-panel g3d-stats-pill" id="g3dStatsPill">
+            <span>节点 <strong id="g3dNodeCount">0</strong></span>
+            <span>关系 <strong id="g3dEdgeCount">0</strong></span>
+          </div>
+          <div class="g3d-telemetry">
+            <div>SYS // <strong>HOLO-GRID 3D</strong></div>
+            <div id="g3dHudCoords">YAW 032° · PITCH 19°</div>
+            <div id="g3dHudLock">LOCK // FREE ORBIT</div>
+          </div>
         </div>
       </div>
 
@@ -296,13 +387,14 @@ GRAPH_3D_HTML = r"""
       <div class="g3d-hud-bottom">
         <div class="g3d-hud-panel g3d-toolbar">
           <button id="g3dRotateBtn" class="g3d-tool-btn active" type="button">自动旋转</button>
-          <button id="g3dLabelBtn" class="g3d-tool-btn active" type="button">节点标签</button>
+          <button id="g3dLabelBtn" class="g3d-tool-btn active" type="button">全息卡片</button>
+          <button id="g3dPillarBtn" class="g3d-tool-btn active" type="button">定位光柱</button>
           <button id="g3dInvalidBtn" class="g3d-tool-btn warn" type="button">显示失效边</button>
           <button id="g3dResetCamBtn" class="g3d-tool-btn" type="button">重置视角</button>
           <button id="g3dRelayoutBtn" class="g3d-tool-btn" type="button">重新布局</button>
           <button id="g3dRefreshBtn" class="g3d-tool-btn" type="button">刷新图谱</button>
         </div>
-        <div class="g3d-hint">左键拖动旋转 · 滚轮缩放 · 右键/Shift拖动平移 · 点击节点聚焦 · 双击飞近</div>
+        <div class="g3d-hint">DRAG ORBIT · WHEEL ZOOM · RIGHT/SHIFT PAN · CLICK LOCK · DBLCLICK FLY</div>
       </div>
     </section>
 
@@ -329,7 +421,7 @@ GRAPH_3D_HTML = r"""
               </div>
               <div style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.07);border-radius:8px;padding:8px 10px;">
                 <div style="font-size:10px;color:var(--text-muted);">局部项目节点</div>
-                <div id="g3dOvLocal" style="font-size:13px;font-weight:600;color:#60a5fa;margin-top:2px;">0</div>
+                <div id="g3dOvLocal" style="font-size:13px;font-weight:600;color:#38bdf8;margin-top:2px;">0</div>
               </div>
             </div>
             <div id="g3dTypeBars"></div>
@@ -371,9 +463,9 @@ GRAPH_3D_HTML = r"""
       <div class="side-footer">
         <span class="side-footer-left">
           <span class="dot live"></span>
-          <span id="g3dFooterStatus">3D 引擎就绪 · 纯离线渲染</span>
+          <span id="g3dFooterStatus">HOLO-GRID 3D 就绪 · 纯离线渲染</span>
         </span>
-        <span style="color:var(--accent);font-weight:600;font-size:11px;">3D GRAPH</span>
+        <span style="color:var(--accent);font-weight:600;font-size:11px;">3D HOLO</span>
       </div>
     </aside>
   </div>
@@ -382,16 +474,17 @@ GRAPH_3D_HTML = r"""
 
 GRAPH_3D_JS = r"""
 /* ============================================================================
- * Zero-Dependency 100% Offline 3D Force-Directed Knowledge Graph Engine
+ * Scheme 3: 100% Offline Cyber Spatial Grid + Vertical Holo Drop-Pillars
+ *           + Supersampled HiDPI Neon Conduits + Native ClearType Chamfered Cards
  * ============================================================================ */
 const G3D_TYPE_META = {
-  project:   { label: "项目",   color: "#5b9bff", rgb: "91,155,255",  radius: 10.5, order: 1 },
-  event:     { label: "事件",   color: "#42d9a8", rgb: "66,217,168",  radius: 7.4,  order: 2 },
-  day:       { label: "日期",   color: "#d99b43", rgb: "217,155,67",  radius: 8.2,  order: 3 },
-  community: { label: "社区",   color: "#b67dff", rgb: "182,125,255", radius: 9.8,  order: 4 },
-  directory: { label: "目录",   color: "#60a5fa", rgb: "96,165,250",  radius: 6.2,  order: 5 },
-  entity:    { label: "实体",   color: "#ec6fa8", rgb: "236,111,168", radius: 5.8,  order: 6 },
-  workspace: { label: "工作区", color: "#cbd5e1", rgb: "203,213,225", radius: 11.0, order: 7 }
+  project:   { label: "项目",   code: "PRJ", color: "#5b9bff", rgb: "91,155,255",  radius: 9.5, order: 1 },
+  event:     { label: "事件",   code: "EVT", color: "#42d9a8", rgb: "66,217,168",  radius: 7.2, order: 2 },
+  day:       { label: "日期",   code: "DAY", color: "#f5b041", rgb: "245,176,65",  radius: 7.8, order: 3 },
+  community: { label: "社区",   code: "CLU", color: "#b67dff", rgb: "182,125,255", radius: 9.2, order: 4 },
+  directory: { label: "目录",   code: "DIR", color: "#38bdf8", rgb: "56,189,248",  radius: 5.8, order: 5 },
+  entity:    { label: "实体",   code: "ENT", color: "#f472b6", rgb: "244,114,182", radius: 5.2, order: 6 },
+  workspace: { label: "工作区", code: "WSP", color: "#e2e8f0", rgb: "226,232,240", radius: 9.8, order: 7 }
 };
 
 const G3D_EDGE_LABELS = {
@@ -419,6 +512,7 @@ const g3dState = {
   scope: "",
   includeInvalidated: false,
   showLabels: true,
+  showPillars: true,
   autoRotate: true,
   searchQuery: "",
   enabledTypes: new Set(Object.keys(G3D_TYPE_META)),
@@ -431,6 +525,8 @@ const g3dState = {
   edges: [],
   nodeById: new Map(),
   adjMap: new Map(),
+  domPool: new Map(),
+  cardNodeIds: new Set(),
 
   selectedId: null,
   hoveredId: null,
@@ -439,47 +535,27 @@ const g3dState = {
   // 3D physics
   alpha: 0,
   pulsePhase: 0,
+  floorY: 148,
 
   // 3D spherical camera with smooth fly-to lerp
   cam: {
-    yaw: 0.55, pitch: 0.34, dist: 520, tx: 0, ty: 0, tz: 0,
-    targetYaw: 0.55, targetPitch: 0.34, targetDist: 520, targetTx: 0, targetTy: 0, targetTz: 0,
-    fov: 640
+    yaw: 0.52, pitch: 0.34, dist: 460, tx: 0, ty: 0, tz: 0,
+    targetYaw: 0.52, targetPitch: 0.34, targetDist: 460, targetTx: 0, targetTy: 0, targetTz: 0,
+    fov: 620
   },
 
-  // Pointer interaction state
   pointer: {
     down: false, mode: "orbit", moved: false,
     startX: 0, startY: 0, lastX: 0, lastY: 0,
     x: -9999, y: -9999
   },
 
-  stars: [],
   projected: [],
   rafId: null,
   canvasW: 800,
   canvasH: 600,
-  dpr: 1
+  dpr: 2
 };
-
-// Pre-generate subtle 3D background depth dust so 3D rotation is immediately felt
-(function initG3dStars() {
-  let seed = 1337;
-  const rnd = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
-  for (let i = 0; i < 90; i++) {
-    const u = rnd() * 2 - 1;
-    const th = rnd() * Math.PI * 2;
-    const r = 340 + rnd() * 340;
-    const s = Math.sqrt(1 - u * u);
-    g3dState.stars.push({
-      x: r * s * Math.cos(th),
-      y: r * u * 0.72,
-      z: r * s * Math.sin(th),
-      sz: 0.7 + rnd() * 1.1,
-      a: 0.08 + rnd() * 0.16
-    });
-  }
-})();
 
 function g3dNodeColor(n) {
   if (n.type === "event") {
@@ -488,6 +564,35 @@ function g3dNodeColor(n) {
   }
   const meta = G3D_TYPE_META[n.type] || { color: "#9ca3af", rgb: "156,163,175" };
   return { hex: meta.color, rgb: meta.rgb };
+}
+
+function g3dCleanLabel(n) {
+  const raw = String(n.label || n.id || "").trim();
+  // Clean raw Windows/POSIX absolute paths on workspace nodes into crisp folder basenames
+  if ((n.type === "workspace" || n.type === "directory") && (/^[a-zA-Z]:[\\/]/.test(raw) || raw.startsWith("/"))) {
+    const parts = raw.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean);
+    if (parts.length > 0) return parts[parts.length - 1];
+  }
+  return raw;
+}
+
+function g3dBuildCardSubtitle(n) {
+  const bits = [];
+  if (n.occurred_at) {
+    bits.push(n.occurred_at.replace("T", " ").slice(5, 16));
+  } else if (n.day && n.type !== "day") {
+    bits.push(n.day);
+  }
+  if (n.type === "workspace") bits.push("WORKSPACE");
+  else if (n.type === "project") bits.push(n.scope === "local" ? "LOCAL PRJ" : "PROJECT");
+  else if (n.type === "day") bits.push(`${n.degree || 0} LINKS`);
+  else if (n.type === "community") bits.push(`${n.degree || 0} MEMBERS`);
+  else if (n.type === "event") {
+    if (n.source_origin) bits.push(n.source_origin === "workspace_activity" ? "GIT" : (n.source_origin === "agent_output" ? "AGENT" : "FACT"));
+  } else if (n.degree > 0) {
+    bits.push(`${n.degree} LINKS`);
+  }
+  return bits.filter(Boolean).join(" · ");
 }
 
 function g3dHashUnit(str) {
@@ -503,37 +608,44 @@ function g3dSeedPositions(nodes) {
   const days = Array.from(new Set(nodes.filter(n => n.type === "day").map(n => n.day || n.label))).sort();
   const dayIndex = new Map(days.map((d, i) => [d, i]));
   const total = Math.max(1, nodes.length);
+  const compact = total <= 24;
 
   nodes.forEach((n, idx) => {
     const golden = idx * 2.399963229728653;
     const phi = Math.acos(1 - 2 * ((idx + 0.5) / total));
-    const jitter = (g3dHashUnit(n.id) - 0.5) * 28;
+    const jitter = (g3dHashUnit(n.id) - 0.5) * (compact ? 20 : 28);
 
     if (n.type === "workspace") {
-      n.x = jitter * 0.4; n.y = jitter * 0.3; n.z = jitter * 0.4;
+      const r = compact ? 105 : 42;
+      n.x = Math.cos(golden) * r + jitter * 0.4;
+      n.y = -28 + jitter * 0.3;
+      n.z = Math.sin(golden) * r + jitter * 0.4;
     } else if (n.type === "project" || n.type === "community") {
-      const r = n.type === "project" ? 95 : 135;
+      const r = n.type === "project" ? (compact ? 40 : 95) : 135;
       n.x = r * Math.sin(phi) * Math.cos(golden);
-      n.y = r * Math.cos(phi) * 0.7;
+      n.y = -24 + r * Math.cos(phi) * 0.48;
       n.z = r * Math.sin(phi) * Math.sin(golden);
     } else if (n.type === "day") {
       const di = dayIndex.get(n.day || n.label) || 0;
       const frac = days.length > 1 ? (di / (days.length - 1)) - 0.5 : 0;
       const angle = frac * Math.PI * 1.15;
-      n.x = Math.sin(angle) * 155;
-      n.y = -55 + frac * 40;
-      n.z = Math.cos(angle) * 155 - 40;
+      const r = compact ? 115 : 155;
+      n.x = Math.sin(angle) * r;
+      n.y = -48 + frac * 34;
+      n.z = Math.cos(angle) * r - 35;
     } else {
-      const baseR = n.type === "event" ? 165 : (n.type === "directory" ? 195 : 220);
+      const baseR = compact ? 118 : (n.type === "event" ? 160 : (n.type === "directory" ? 185 : 210));
       const r = baseR + jitter;
       n.x = r * Math.sin(phi) * Math.cos(golden);
-      n.y = r * Math.cos(phi) * 0.82;
+      n.y = -12 + r * Math.cos(phi) * 0.58;
       n.z = r * Math.sin(phi) * Math.sin(golden);
     }
     n.vx = 0; n.vy = 0; n.vz = 0;
-    const meta = G3D_TYPE_META[n.type] || { radius: 6 };
-    const degBoost = Math.min(5.2, Math.sqrt(n.degree || 0) * 1.15);
+    const meta = G3D_TYPE_META[n.type] || { radius: 5.5 };
+    const degBoost = Math.min(4.5, Math.sqrt(n.degree || 0) * 1.0);
     n.r = meta.radius + degBoost;
+    n._cleanLabel = g3dCleanLabel(n);
+    n._sub = g3dBuildCardSubtitle(n);
   });
 }
 
@@ -547,8 +659,7 @@ function g3dStepPhysics(steps) {
     const a = g3dState.alpha;
     if (a < 0.004) break;
 
-    // 1. 3D Coulomb repulsion (O(N^2) fast loop with distance cutoff)
-    const repStrength = N > 180 ? 1350 : 1950;
+    const repStrength = N <= 24 ? 2600 : (N > 180 ? 1350 : 1950);
     for (let i = 0; i < N; i++) {
       const ni = nodes[i];
       for (let j = i + 1; j < N; j++) {
@@ -556,19 +667,18 @@ function g3dStepPhysics(steps) {
         let dx = nj.x - ni.x;
         let dy = nj.y - ni.y;
         let dz = nj.z - ni.z;
-        const dist2 = dx * dx + dy * dy + dz * dz + 36;
-        if (dist2 > 140000) continue;
+        const dist2 = dx * dx + dy * dy + dz * dz + 48;
+        if (dist2 > 150000) continue;
         const inv = 1 / Math.sqrt(dist2);
         const f = (repStrength * a) / dist2;
         const fx = dx * inv * f;
-        const fy = dy * inv * f;
+        const fy = dy * inv * f * 0.78;
         const fz = dz * inv * f;
         ni.vx -= fx; ni.vy -= fy; ni.vz -= fz;
         nj.vx += fx; nj.vy += fy; nj.vz += fz;
       }
     }
 
-    // 2. Hooke spring attraction along edges
     for (let i = 0; i < edges.length; i++) {
       const e = edges[i];
       const ns = e._s;
@@ -578,10 +688,12 @@ function g3dStepPhysics(steps) {
       const dy = nt.y - ns.y;
       const dz = nt.z - ns.z;
       const dist = Math.sqrt(dx * dx + dy * dy + dz * dz) || 0.001;
-      const rest = (e.type === "PARENT_OF" || e.type === "BELONGS_TO") ? 56
-        : (e.type === "OCCURRED_ON" || e.type === "IN_COMMUNITY") ? 78
-        : 92;
-      const k = (e.is_invalidated ? 0.012 : 0.038) * a;
+      const rest = N <= 24
+        ? 112
+        : ((e.type === "PARENT_OF" || e.type === "BELONGS_TO") ? 64
+          : (e.type === "OCCURRED_ON" || e.type === "IN_COMMUNITY") ? 84
+          : 98);
+      const k = (e.is_invalidated ? 0.012 : 0.036) * a;
       const force = (dist - rest) * k;
       const fx = (dx / dist) * force;
       const fy = (dy / dist) * force;
@@ -590,17 +702,16 @@ function g3dStepPhysics(steps) {
       nt.vx -= fx; nt.vy -= fy; nt.vz -= fz;
     }
 
-    // 3. Gentle centering gravity + damping integration
     const grav = 0.012 * a;
     for (let i = 0; i < N; i++) {
       const n = nodes[i];
       n.vx = (n.vx - n.x * grav) * 0.82;
-      n.vy = (n.vy - n.y * grav) * 0.82;
+      // Slight upward bias so floating nodes sit cleanly above the cyber floor grid
+      n.vy = (n.vy - (n.y + 18) * grav * 1.15) * 0.82;
       n.vz = (n.vz - n.z * grav) * 0.82;
-      // Clamp extreme impulse
       const sp = Math.sqrt(n.vx * n.vx + n.vy * n.vy + n.vz * n.vz);
-      if (sp > 22) {
-        const sc = 22 / sp;
+      if (sp > 20) {
+        const sc = 20 / sp;
         n.vx *= sc; n.vy *= sc; n.vz *= sc;
       }
       n.x += n.vx; n.y += n.vy; n.z += n.vz;
@@ -608,6 +719,86 @@ function g3dStepPhysics(steps) {
 
     g3dState.alpha *= 0.985;
   }
+
+  // Keep the cyber floor grid gracefully anchored beneath the lowest node
+  let maxY = 80;
+  for (let i = 0; i < N; i++) {
+    if (nodes[i].y > maxY) maxY = nodes[i].y;
+  }
+  g3dState.floorY = Math.min(220, Math.max(118, maxY + 52));
+}
+
+function g3dSyncDomPool() {
+  const layer = document.getElementById("g3dDomLayer");
+  if (!layer) return;
+  layer.innerHTML = "";
+  g3dState.domPool.clear();
+  g3dState.cardNodeIds.clear();
+
+  const N = g3dState.nodes.length;
+  const sparseAllCards = N <= 24;
+
+  // Choose primary nodes rendered as chamfered holo data cards (capped cleanly for dense graphs)
+  const ranked = g3dState.nodes.slice().sort((a, b) => {
+    const pA = ["project", "workspace", "community", "day", "event"].includes(a.type) ? 1 : 0;
+    const pB = ["project", "workspace", "community", "day", "event"].includes(b.type) ? 1 : 0;
+    if (pA !== pB) return pB - pA;
+    return (b.degree || 0) - (a.degree || 0);
+  });
+  const cardBudget = sparseAllCards ? N : 28;
+  ranked.forEach((n, idx) => {
+    if (sparseAllCards || idx < cardBudget || ["project", "workspace", "community"].includes(n.type)) {
+      g3dState.cardNodeIds.add(n.id);
+    }
+  });
+
+  g3dState.nodes.forEach(n => {
+    const col = g3dNodeColor(n);
+    const meta = G3D_TYPE_META[n.type] || { code: "NOD" };
+    const isCard = g3dState.cardNodeIds.has(n.id);
+    const el = document.createElement("div");
+    el.style.display = "none";
+
+    if (isCard) {
+      el.className = "g3d-holo-card";
+      el.style.borderLeftColor = col.hex;
+      el.style.borderColor = `rgba(${col.rgb}, 0.36)`;
+      el.innerHTML = `
+        <div class="g3d-holo-top">
+          <span class="g3d-holo-code" style="color:${col.hex};">${escapeHtml(meta.code)}</span>
+          <span class="g3d-holo-title">${escapeHtml(n._cleanLabel)}</span>
+        </div>
+        ${n._sub ? `<div class="g3d-holo-sub">${escapeHtml(n._sub)}</div>` : ""}
+      `;
+      el.addEventListener("mouseenter", (ev) => {
+        g3dState.hoveredId = n.id;
+        const rect = document.getElementById("g3dStage").getBoundingClientRect();
+        g3dUpdateTooltip({ node: n }, ev.clientX - rect.left, ev.clientY - rect.top);
+      });
+      el.addEventListener("mousemove", (ev) => {
+        const rect = document.getElementById("g3dStage").getBoundingClientRect();
+        g3dUpdateTooltip({ node: n }, ev.clientX - rect.left, ev.clientY - rect.top);
+      });
+      el.addEventListener("mouseleave", () => {
+        if (g3dState.hoveredId === n.id) g3dState.hoveredId = null;
+        g3dUpdateTooltip(null);
+      });
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        g3dSelectAndFocus(n.id, false);
+      });
+      el.addEventListener("dblclick", (ev) => {
+        ev.stopPropagation();
+        g3dSelectAndFocus(n.id, true);
+      });
+    } else {
+      el.className = "g3d-sat-label";
+      el.innerHTML = `<span class="g3d-sat-tag" style="color:${col.hex};background:rgba(${col.rgb},0.12);">${escapeHtml(meta.code)}</span><span>${escapeHtml(n._cleanLabel.length > 18 ? n._cleanLabel.slice(0, 17) + "…" : n._cleanLabel)}</span>`;
+    }
+
+    layer.appendChild(el);
+    g3dState.domPool.set(n.id, { el, isCard, col });
+  });
 }
 
 function g3dRebuildVisibleGraph(reseed) {
@@ -658,9 +849,10 @@ function g3dRebuildVisibleGraph(reseed) {
 
   g3dState.alpha = reseed || prevPos.size === 0 ? 1.0 : 0.35;
   if (nodes.length > 0) {
-    g3dStepPhysics(reseed || prevPos.size === 0 ? 60 : 12);
+    g3dStepPhysics(reseed || prevPos.size === 0 ? 64 : 14);
   }
 
+  g3dSyncDomPool();
   g3dApplySearchFilter(false);
   g3dUpdateHudStats();
   g3dRenderInspector();
@@ -672,7 +864,7 @@ function g3dApplySearchFilter(flyToFirst) {
   if (!q) return;
   let firstMatch = null;
   for (const n of g3dState.nodes) {
-    const hay = `${n.label} ${n.summary || ""} ${n.day || ""} ${n.path || ""} ${(n.aliases || []).join(" ")}`.toLowerCase();
+    const hay = `${n.label} ${n._cleanLabel || ""} ${n.summary || ""} ${n.day || ""} ${n.path || ""} ${(n.aliases || []).join(" ")}`.toLowerCase();
     if (hay.includes(q)) {
       g3dState.matchedIds.add(n.id);
       if (!firstMatch) firstMatch = n;
@@ -699,9 +891,10 @@ function g3dSelectAndFocus(nodeId, fly) {
 }
 
 function g3dResetCamera() {
-  g3dState.cam.targetYaw = 0.55;
+  const N = g3dState.nodes.length;
+  g3dState.cam.targetYaw = 0.52;
   g3dState.cam.targetPitch = 0.34;
-  g3dState.cam.targetDist = g3dState.nodes.length > 120 ? 540 : 440;
+  g3dState.cam.targetDist = N <= 20 ? 390 : (N <= 100 ? 470 : 540);
   g3dState.cam.targetTx = 0;
   g3dState.cam.targetTy = 0;
   g3dState.cam.targetTz = 0;
@@ -716,10 +909,8 @@ function g3dProjectPoint(x, y, z) {
   const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
   const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
 
-  // Rotate around Y (yaw)
   const x1 = dx * cy - dz * sy;
   const z1 = dx * sy + dz * cy;
-  // Rotate around X (pitch)
   const y2 = dy * cp - z1 * sp;
   const z2 = dy * sp + z1 * cp;
 
@@ -734,20 +925,32 @@ function g3dProjectPoint(x, y, z) {
   };
 }
 
+function g3dDrawReticle(ctx, sx, sy, r, hex) {
+  const b = r + 7;
+  const arm = Math.max(5, Math.min(9, r * 0.55));
+  ctx.strokeStyle = hex;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(sx - b, sy - b + arm); ctx.lineTo(sx - b, sy - b); ctx.lineTo(sx - b + arm, sy - b);
+  ctx.moveTo(sx + b - arm, sy - b); ctx.lineTo(sx + b, sy - b); ctx.lineTo(sx + b, sy - b + arm);
+  ctx.moveTo(sx - b, sy + b - arm); ctx.lineTo(sx - b, sy + b); ctx.lineTo(sx - b + arm, sy + b);
+  ctx.moveTo(sx + b - arm, sy + b); ctx.lineTo(sx + b, sy + b); ctx.lineTo(sx + b, sy + b - arm);
+  ctx.stroke();
+}
+
 function g3dDrawFrame() {
   const canvas = document.getElementById("graph3dCanvas");
   if (!canvas || !g3dState.active) return;
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { alpha: false });
   if (!ctx) return;
 
   const W = g3dState.canvasW;
   const H = g3dState.canvasH;
   const dpr = g3dState.dpr;
 
-  // Smooth camera interpolation + gentle auto-rotation
   const cam = g3dState.cam;
   if (g3dState.autoRotate && !g3dState.pointer.down) {
-    cam.targetYaw += 0.0024;
+    cam.targetYaw += 0.0022;
   }
   cam.yaw += (cam.targetYaw - cam.yaw) * 0.12;
   cam.pitch += (cam.targetPitch - cam.pitch) * 0.12;
@@ -759,36 +962,48 @@ function g3dDrawFrame() {
   if (g3dState.alpha >= 0.004) {
     g3dStepPhysics(1);
   }
-  g3dState.pulsePhase = (g3dState.pulsePhase + 0.012) % 1;
+  g3dState.pulsePhase = (g3dState.pulsePhase + 0.011) % 1;
+
+  // Update telemetry HUD
+  const coordsEl = document.getElementById("g3dHudCoords");
+  if (coordsEl) {
+    const yawDeg = String(((Math.round(cam.yaw * 180 / Math.PI) % 360) + 360) % 360).padStart(3, "0");
+    const pitDeg = String(Math.round(cam.pitch * 180 / Math.PI)).padStart(2, "0");
+    coordsEl.textContent = `YAW ${yawDeg}° · PITCH ${pitDeg}° · Z ${Math.round(cam.dist)}`;
+  }
+  const lockEl = document.getElementById("g3dHudLock");
+  if (lockEl) {
+    const fNode = g3dState.nodeById.get(g3dState.hoveredId || g3dState.selectedId);
+    lockEl.textContent = fNode ? `LOCK // ${fNode._cleanLabel.slice(0, 18)}` : "LOCK // FREE ORBIT";
+  }
 
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = "#0d0e12";
+  ctx.fillRect(0, 0, W, H);
 
-  // 1. Subtle 3D equatorial reference ring + background dust
-  ctx.save();
-  for (let i = 0; i < g3dState.stars.length; i++) {
-    const st = g3dState.stars[i];
-    const p = g3dProjectPoint(st.x, st.y, st.z);
-    if (!p) continue;
-    ctx.fillStyle = `rgba(255,255,255,${(st.a * Math.min(1, p.scale * 0.9)).toFixed(3)})`;
-    ctx.beginPath();
-    ctx.arc(p.sx, p.sy, Math.max(0.5, st.sz * p.scale * 0.7), 0, Math.PI * 2);
-    ctx.fill();
-  }
-  // Subtle rotating 3D horizon ring at y = 0
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.038)";
+  // Subtle sci-fi ambient vignette
+  const vig = ctx.createRadialGradient(W * 0.5, H * 0.48, 24, W * 0.5, H * 0.5, W * 0.62);
+  vig.addColorStop(0, "rgba(66, 217, 168, 0.075)");
+  vig.addColorStop(0.45, "rgba(56, 189, 248, 0.035)");
+  vig.addColorStop(1, "rgba(13, 14, 18, 0)");
+  ctx.fillStyle = vig;
+  ctx.fillRect(0, 0, W, H);
+
+  // 1. 3D Cyber Perspective Wireframe Floor Grid
+  const floorY = g3dState.floorY;
+  const gridExt = g3dState.nodes.length <= 24 ? 260 : 320;
+  const gridStep = g3dState.nodes.length <= 24 ? 52 : 64;
   ctx.lineWidth = 1;
-  ctx.beginPath();
-  let ringStarted = false;
-  for (let k = 0; k <= 64; k++) {
-    const a = (k / 64) * Math.PI * 2;
-    const p = g3dProjectPoint(Math.cos(a) * 235, 0, Math.sin(a) * 235);
-    if (!p) { ringStarted = false; continue; }
-    if (!ringStarted) { ctx.moveTo(p.sx, p.sy); ringStarted = true; }
-    else ctx.lineTo(p.sx, p.sy);
+  for (let g = -gridExt; g <= gridExt; g += gridStep) {
+    const isAxis = g === 0;
+    ctx.strokeStyle = isAxis ? "rgba(56, 189, 248, 0.19)" : "rgba(56, 189, 248, 0.095)";
+    const a1 = g3dProjectPoint(g, floorY, -gridExt);
+    const a2 = g3dProjectPoint(g, floorY, gridExt);
+    if (a1 && a2) { ctx.beginPath(); ctx.moveTo(a1.sx, a1.sy); ctx.lineTo(a2.sx, a2.sy); ctx.stroke(); }
+    const b1 = g3dProjectPoint(-gridExt, floorY, g);
+    const b2 = g3dProjectPoint(gridExt, floorY, g);
+    if (b1 && b2) { ctx.beginPath(); ctx.moveTo(b1.sx, b1.sy); ctx.lineTo(b2.sx, b2.sy); ctx.stroke(); }
   }
-  ctx.stroke();
-  ctx.restore();
 
   // 2. Project all nodes
   const projMap = new Map();
@@ -796,13 +1011,16 @@ function g3dDrawFrame() {
   for (let i = 0; i < g3dState.nodes.length; i++) {
     const n = g3dState.nodes[i];
     const p = g3dProjectPoint(n.x, n.y, n.z);
-    if (!p) continue;
-    const item = { node: n, sx: p.sx, sy: p.sy, depth: p.depth, scale: p.scale, sr: Math.max(2.4, n.r * p.scale) };
+    if (!p) {
+      const domRec = g3dState.domPool.get(n.id);
+      if (domRec) domRec.el.style.display = "none";
+      continue;
+    }
+    const item = { node: n, sx: p.sx, sy: p.sy, depth: p.depth, scale: p.scale, sr: Math.max(2.6, n.r * p.scale) };
     projMap.set(n.id, item);
     projectedList.push(item);
   }
 
-  // Focus & search sets
   const focusId = g3dState.hoveredId || g3dState.selectedId;
   const focusNeighbors = new Set();
   if (focusId) {
@@ -812,7 +1030,48 @@ function g3dDrawFrame() {
   }
   const hasSearch = g3dState.searchQuery.trim().length > 0;
 
-  // 3. Draw 3D Edges (sorted subtly by average depth)
+  // 3. Vertical Holographic Drop-Pillars anchoring floating 3D nodes onto the grid floor
+  if (g3dState.showPillars) {
+    for (let i = 0; i < projectedList.length; i++) {
+      const item = projectedList[i];
+      const n = item.node;
+      const isPrimary = g3dState.cardNodeIds.has(n.id) || n.id === g3dState.selectedId || n.id === g3dState.hoveredId || (hasSearch && g3dState.matchedIds.has(n.id));
+      if (!isPrimary) continue;
+      const pFloor = g3dProjectPoint(n.x, floorY, n.z);
+      if (!pFloor) continue;
+
+      const col = g3dNodeColor(n);
+      const inFocus = !focusId || focusNeighbors.has(n.id);
+      const matchDim = hasSearch && !g3dState.matchedIds.has(n.id) && n.id !== g3dState.selectedId;
+      const strong = inFocus && !matchDim;
+
+      ctx.save();
+      const lg = ctx.createLinearGradient(item.sx, item.sy, pFloor.sx, pFloor.sy);
+      lg.addColorStop(0, `rgba(${col.rgb}, ${strong ? 0.34 : 0.06})`);
+      lg.addColorStop(1, `rgba(${col.rgb}, ${strong ? 0.56 : 0.1})`);
+      ctx.strokeStyle = lg;
+      ctx.setLineDash([2, 3]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(item.sx, item.sy);
+      ctx.lineTo(pFloor.sx, pFloor.sy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Anchor target ring on cyber floor
+      ctx.strokeStyle = `rgba(${col.rgb}, ${strong ? 0.62 : 0.14})`;
+      ctx.beginPath();
+      ctx.ellipse(pFloor.sx, pFloor.sy, Math.max(2.5, 6.2 * pFloor.scale), Math.max(1.2, 2.6 * pFloor.scale), 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = strong ? col.hex : `rgba(${col.rgb}, 0.2)`;
+      ctx.beginPath();
+      ctx.arc(pFloor.sx, pFloor.sy, Math.max(1, 1.6 * pFloor.scale), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // 4. Draw Dual-Pass Razor-Sharp Neon Laser Edges
   const pulsePos = g3dState.pulsePhase;
   for (let i = 0; i < g3dState.edges.length; i++) {
     const e = g3dState.edges[i];
@@ -822,56 +1081,78 @@ function g3dDrawFrame() {
 
     const isConnectedToFocus = focusId && (e.source === focusId || e.target === focusId);
     const isSearchEdge = hasSearch && (g3dState.matchedIds.has(e.source) || g3dState.matchedIds.has(e.target));
+    const colS = g3dNodeColor(ps.node);
+    const colT = g3dNodeColor(pt.node);
 
-    let alpha = 0.22;
-    let width = 0.85;
-    if (focusId) {
-      alpha = isConnectedToFocus ? 0.78 : 0.045;
-      width = isConnectedToFocus ? 1.55 : 0.65;
-    } else if (hasSearch) {
-      alpha = isSearchEdge ? 0.56 : 0.05;
-      width = isSearchEdge ? 1.2 : 0.65;
-    } else {
-      const avgDepth = (ps.depth + pt.depth) * 0.5;
-      const fog = Math.max(0.28, Math.min(1.0, 620 / avgDepth));
-      alpha = 0.24 * fog;
-    }
+    const mx = (ps.sx + pt.sx) * 0.5;
+    const my = (ps.sy + pt.sy) * 0.5;
+    const dx = pt.sx - ps.sx, dy = pt.sy - ps.sy;
+    const curve = ((i % 2 === 0 ? 1 : -1) * 0.08);
+    const cx = mx - dy * curve;
+    const cy = my + dx * curve;
 
     ctx.save();
     if (e.is_invalidated) {
+      const invAlpha = isConnectedToFocus ? 0.88 : (focusId ? 0.12 : 0.45);
       ctx.setLineDash([4, 4]);
-      ctx.strokeStyle = `rgba(244, 91, 105, ${Math.min(0.9, alpha * 2.1).toFixed(3)})`;
-    } else if (isConnectedToFocus) {
-      const col = g3dNodeColor(pt.node);
-      ctx.strokeStyle = `rgba(${col.rgb}, ${alpha.toFixed(3)})`;
-    } else {
-      ctx.strokeStyle = `rgba(180, 198, 224, ${alpha.toFixed(3)})`;
-    }
-    ctx.lineWidth = width;
-    ctx.beginPath();
-    ctx.moveTo(ps.sx, ps.sy);
-    ctx.lineTo(pt.sx, pt.sy);
-    ctx.stroke();
-
-    // Animated fiber-optic signal pulse along focused edges
-    if (isConnectedToFocus && !e.is_invalidated) {
-      const t = (pulsePos + (i * 0.17)) % 1;
-      const px = ps.sx + (pt.sx - ps.sx) * t;
-      const py = ps.sy + (pt.sy - ps.sy) * t;
-      const col = g3dNodeColor(pt.node);
-      ctx.fillStyle = `rgba(${col.rgb}, 0.95)`;
+      ctx.strokeStyle = `rgba(244, 91, 105, ${invAlpha.toFixed(3)})`;
+      ctx.lineWidth = isConnectedToFocus ? 1.5 : 0.9;
       ctx.beginPath();
-      ctx.arc(px, py, 2.3, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.moveTo(ps.sx, ps.sy);
+      ctx.quadraticCurveTo(cx, cy, pt.sx, pt.sy);
+      ctx.stroke();
+    } else {
+      if (isConnectedToFocus || isSearchEdge) {
+        // Pass 1: crisp neon aura
+        const aura = ctx.createLinearGradient(ps.sx, ps.sy, pt.sx, pt.sy);
+        aura.addColorStop(0, `rgba(${colS.rgb}, 0.22)`);
+        aura.addColorStop(1, `rgba(${colT.rgb}, 0.22)`);
+        ctx.strokeStyle = aura;
+        ctx.lineWidth = 3.6;
+        ctx.beginPath();
+        ctx.moveTo(ps.sx, ps.sy);
+        ctx.quadraticCurveTo(cx, cy, pt.sx, pt.sy);
+        ctx.stroke();
+      }
+      // Pass 2: sharp bright laser core
+      let a1 = 0.34, a2 = 0.24, lw = 0.85;
+      if (focusId) {
+        a1 = isConnectedToFocus ? 0.92 : 0.055;
+        a2 = isConnectedToFocus ? 0.84 : 0.04;
+        lw = isConnectedToFocus ? 1.35 : 0.65;
+      } else if (hasSearch) {
+        a1 = isSearchEdge ? 0.78 : 0.06;
+        a2 = isSearchEdge ? 0.68 : 0.045;
+        lw = isSearchEdge ? 1.25 : 0.65;
+      }
+      const grad = ctx.createLinearGradient(ps.sx, ps.sy, pt.sx, pt.sy);
+      grad.addColorStop(0, `rgba(${colS.rgb}, ${a1})`);
+      grad.addColorStop(1, `rgba(${colT.rgb}, ${a2})`);
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = lw;
+      ctx.beginPath();
+      ctx.moveTo(ps.sx, ps.sy);
+      ctx.quadraticCurveTo(cx, cy, pt.sx, pt.sy);
+      ctx.stroke();
+
+      // Streaming high-contrast energy packet along focused edges
+      if (isConnectedToFocus) {
+        const t = (pulsePos + (i * 0.19)) % 1;
+        const inv = 1 - t;
+        const px = inv * inv * ps.sx + 2 * inv * t * cx + t * t * pt.sx;
+        const py = inv * inv * ps.sy + 2 * inv * t * cy + t * t * pt.sy;
+        ctx.fillStyle = `rgba(${colT.rgb}, 0.38)`;
+        ctx.beginPath(); ctx.arc(px, py, 4.4, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = "#ffffff";
+        ctx.beginPath(); ctx.arc(px, py, 1.6, 0, Math.PI * 2); ctx.fill();
+      }
     }
     ctx.restore();
   }
 
-  // 4. Painter's sort: draw farthest nodes first, nearest nodes last
+  // 5. Sort far -> near, render crisp satellite cyber-diamonds & update Native ClearType DOM Holo Cards
   projectedList.sort((a, b) => b.depth - a.depth);
   g3dState.projected = projectedList;
-
-  const labelsToDraw = [];
 
   for (let i = 0; i < projectedList.length; i++) {
     const item = projectedList[i];
@@ -882,92 +1163,77 @@ function g3dDrawFrame() {
     const isMatch = hasSearch && g3dState.matchedIds.has(n.id);
     const inFocus = !focusId || focusNeighbors.has(n.id);
 
-    let alpha = Math.max(0.32, Math.min(1.0, 680 / item.depth));
-    if (focusId && !inFocus) alpha = 0.14;
-    else if (hasSearch && !isMatch && !isSelected) alpha = 0.15;
+    let alpha = Math.max(0.42, Math.min(1.0, 680 / item.depth));
+    if (focusId && !inFocus) alpha = 0.16;
+    else if (hasSearch && !isMatch && !isSelected) alpha = 0.16;
     if (isSelected || isHovered || isMatch) alpha = 1.0;
 
-    const r = item.sr * (isSelected ? 1.24 : (isHovered ? 1.16 : 1.0));
-
-    // Outer ambient bloom halo for hubs, projects, communities, hovered/selected/matched nodes
-    if (alpha > 0.4 && (isSelected || isHovered || isMatch || n.type === "project" || n.type === "community" || n.degree >= 5)) {
-      const glowR = r * (isSelected || isHovered ? 3.1 : 2.3);
-      const g = ctx.createRadialGradient(item.sx, item.sy, r * 0.2, item.sx, item.sy, glowR);
-      g.addColorStop(0, `rgba(${col.rgb}, ${(alpha * 0.42).toFixed(3)})`);
-      g.addColorStop(1, `rgba(${col.rgb}, 0)`);
-      ctx.fillStyle = g;
-      ctx.beginPath();
-      ctx.arc(item.sx, item.sy, glowR, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // 3D specular sphere shading
-    ctx.save();
-    ctx.globalAlpha = alpha;
-    const grad = ctx.createRadialGradient(
-      item.sx - r * 0.34, item.sy - r * 0.34, Math.max(0.5, r * 0.1),
-      item.sx, item.sy, r
+    const domRec = g3dState.domPool.get(n.id);
+    // In dense graphs (>24 nodes) while focused on a node, collapse unrelated background cards to crisp diamonds
+    const hideDimmedCard = Boolean(
+      domRec && domRec.isCard && g3dState.nodes.length > 24
+      && ((focusId && !inFocus) || (hasSearch && !isMatch && !isSelected))
     );
-    grad.addColorStop(0, "#ffffff");
-    grad.addColorStop(0.28, col.hex);
-    grad.addColorStop(1, "rgba(18, 18, 24, 0.92)");
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(item.sx, item.sy, r, 0, Math.PI * 2);
-    ctx.fill();
+    const renderAsHoloCard = Boolean(domRec && domRec.isCard && g3dState.showLabels && !hideDimmedCard);
 
-    // Selection / match crisp outer ring
-    if (isSelected || isHovered || isMatch) {
-      ctx.strokeStyle = isSelected ? "#ffffff" : col.hex;
-      ctx.lineWidth = isSelected ? 1.8 : 1.3;
+    // Draw crisp geometric cyber-diamond on canvas for satellite nodes (or all nodes when cards hidden)
+    if (!renderAsHoloCard) {
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      const d = Math.max(3.6, item.sr * (isSelected ? 1.15 : 0.82));
+      ctx.fillStyle = "#101522";
+      ctx.strokeStyle = isSelected || isHovered ? "#ffffff" : col.hex;
+      ctx.lineWidth = isSelected || isHovered ? 1.6 : 1.25;
       ctx.beginPath();
-      ctx.arc(item.sx, item.sy, r + 3.2, 0, Math.PI * 2);
+      ctx.moveTo(item.sx, item.sy - d);
+      ctx.lineTo(item.sx + d, item.sy);
+      ctx.lineTo(item.sx, item.sy + d);
+      ctx.lineTo(item.sx - d, item.sy);
+      ctx.closePath();
+      ctx.fill();
       ctx.stroke();
+
+      ctx.fillStyle = col.hex;
+      ctx.beginPath();
+      ctx.arc(item.sx, item.sy, Math.max(1.4, d * 0.34), 0, Math.PI * 2);
+      ctx.fill();
+
+      if (isSelected || isHovered || isMatch) {
+        g3dDrawReticle(ctx, item.sx, item.sy, d, col.hex);
+      }
+      ctx.restore();
     }
-    ctx.restore();
 
-    // Decide LOD label visibility
-    const showThisLabel = isSelected || isHovered || isMatch
-      || (focusId && focusNeighbors.has(n.id) && g3dState.showLabels)
-      || (g3dState.showLabels && !focusId && (
-        n.type === "project" || n.type === "community" || n.type === "workspace"
-        || (n.type === "day" && item.scale > 0.9)
-        || (n.degree >= 4 && item.scale > 1.05)
-        || (item.scale > 1.55)
-      ));
-
-    if (showThisLabel) {
-      labelsToDraw.push({ item, col, alpha, isHighlight: isSelected || isHovered || isMatch });
+    // Update native ClearType DOM Holo Card or satellite label
+    if (!domRec) continue;
+    const el = domRec.el;
+    if (domRec.isCard) {
+      if (!renderAsHoloCard) {
+        el.style.display = "none";
+        continue;
+      }
+      el.style.display = "inline-flex";
+      el.style.zIndex = String(10 + i + (isSelected || isHovered ? 300 : 0));
+      el.style.opacity = alpha.toFixed(2);
+      el.classList.toggle("active", isSelected || isHovered);
+      el.classList.toggle("matched", isMatch);
+      el.style.borderColor = (isSelected || isHovered) ? col.hex : (isMatch ? "#42d9a8" : `rgba(${col.rgb}, 0.38)`);
+      el.style.borderLeftColor = col.hex;
+      const cScale = Math.max(0.84, Math.min(1.06, item.scale * 0.78)).toFixed(3);
+      el.style.transform = `translate3d(${Math.round(item.sx)}px, ${Math.round(item.sy)}px, 0) translate(-50%, -50%) scale(${cScale})`;
+    } else {
+      const showSatLbl = isSelected || isHovered || isMatch
+        || (g3dState.showLabels && focusId && focusNeighbors.has(n.id))
+        || (g3dState.showLabels && !focusId && (n.degree >= 4 && item.scale > 1.05 || item.scale > 1.55));
+      if (!showSatLbl) {
+        el.style.display = "none";
+        continue;
+      }
+      el.style.display = "inline-flex";
+      el.style.zIndex = String(10 + i + (isSelected || isHovered ? 300 : 0));
+      el.style.opacity = alpha.toFixed(2);
+      el.style.transform = `translate3d(${Math.round(item.sx)}px, ${Math.round(item.sy + item.sr + 8)}px, 0) translate(-50%, 0)`;
     }
-  }
-
-  // 5. Crisp CJK/Latin Labels Layer (drawn on top with subtle dark pill readability)
-  ctx.textBaseline = "middle";
-  ctx.textAlign = "center";
-  for (let i = 0; i < labelsToDraw.length; i++) {
-    const { item, alpha, isHighlight } = labelsToDraw[i];
-    const n = item.node;
-    const raw = n.label || n.id;
-    const text = raw.length > 20 ? raw.slice(0, 19) + "…" : raw;
-    const fontSize = isHighlight ? 12 : Math.max(10, Math.min(11.5, Math.round(9.5 * item.scale)));
-    ctx.font = `${isHighlight ? "600 " : "500 "}${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif`;
-
-    const ly = item.sy + item.sr + fontSize * 0.85 + 3;
-    const tw = ctx.measureText(text).width;
-
-    ctx.save();
-    ctx.globalAlpha = isHighlight ? 0.96 : Math.min(0.86, alpha);
-    ctx.fillStyle = "rgba(19, 19, 22, 0.76)";
-    const px = 5, py = 2;
-    const bx = item.sx - tw * 0.5 - px;
-    const by = ly - fontSize * 0.5 - py;
-    ctx.beginPath();
-    ctx.roundRect(bx, by, tw + px * 2, fontSize + py * 2, 5);
-    ctx.fill();
-
-    ctx.fillStyle = isHighlight ? "rgba(255,255,255,0.96)" : "rgba(255,255,255,0.82)";
-    ctx.fillText(text, item.sx, ly);
-    ctx.restore();
   }
 }
 
@@ -992,10 +1258,9 @@ function g3dStopLoop() {
 }
 
 function g3dPickNodeAt(x, y) {
-  // projected is sorted far -> near, so iterate in reverse to pick closest front node
   for (let i = g3dState.projected.length - 1; i >= 0; i--) {
     const item = g3dState.projected[i];
-    const hitR = Math.max(10, item.sr + 4);
+    const hitR = Math.max(12, item.sr + 5);
     const dx = x - item.sx;
     const dy = y - item.sy;
     if (dx * dx + dy * dy <= hitR * hitR) return item;
@@ -1010,21 +1275,21 @@ function g3dUpdateTooltip(hit, x, y) {
     return;
   }
   const n = hit.node;
-  const meta = G3D_TYPE_META[n.type] || { label: n.type, color: "#9ca3af" };
+  const meta = G3D_TYPE_META[n.type] || { label: n.type, code: "NOD", color: "#9ca3af" };
   const col = g3dNodeColor(n);
   const ts = n.occurred_at ? n.occurred_at.replace("T", " ").slice(0, 16) : (n.day || "");
   tip.innerHTML = `
     <div class="g3d-tooltip-head">
-      <span class="g3d-chip-dot" style="background:${col.hex};box-shadow:0 0 8px ${col.hex};"></span>
-      <span>${escapeHtml(meta.label)}</span>
-      <span>· ${n.scope === "local" ? "局部" : "全局"}</span>
+      <span class="g3d-chip-dot" style="background:${col.hex};"></span>
+      <span style="color:${col.hex};font-family:ui-monospace,monospace;font-weight:700;">${escapeHtml(meta.code)}</span>
+      <span>${escapeHtml(meta.label)} · ${n.scope === "local" ? "局部" : "全局"}</span>
       ${ts ? `<span>· ${escapeHtml(ts)}</span>` : ""}
     </div>
-    <div class="g3d-tooltip-title">${escapeHtml(n.label)}</div>
-    <div class="g3d-tooltip-meta">关联度 ${n.degree || 0}${n.source_origin ? ` · ${escapeHtml(G3D_ORIGIN_LABELS[n.source_origin] || n.source_origin)}` : ""}</div>
+    <div class="g3d-tooltip-title">${escapeHtml(n._cleanLabel || n.label)}</div>
+    <div class="g3d-tooltip-meta">关联度 ${n.degree || 0}${n.path ? ` · ${escapeHtml(n.path)}` : (n.source_origin ? ` · ${escapeHtml(G3D_ORIGIN_LABELS[n.source_origin] || n.source_origin)}` : "")}</div>
   `;
-  const left = Math.min(g3dState.canvasW - 290, Math.max(12, x + 14));
-  const top = Math.min(g3dState.canvasH - 96, Math.max(12, y - 10));
+  const left = Math.min(g3dState.canvasW - 300, Math.max(12, x + 16));
+  const top = Math.min(g3dState.canvasH - 102, Math.max(12, y - 12));
   tip.style.left = `${left}px`;
   tip.style.top = `${top}px`;
   tip.style.display = "block";
@@ -1036,12 +1301,13 @@ function g3dResizeCanvas() {
   if (!stage || !canvas) return;
   const rect = stage.getBoundingClientRect();
   if (rect.width < 10 || rect.height < 10) return;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  g3dState.canvasW = rect.width;
-  g3dState.canvasH = rect.height;
+  // Supersample >= 2x DPR for razor-sharp cyber grid & neon laser conduits
+  const dpr = Math.max(2, Math.min(window.devicePixelRatio || 1, 3));
+  g3dState.canvasW = Math.round(rect.width);
+  g3dState.canvasH = Math.round(rect.height);
   g3dState.dpr = dpr;
-  canvas.width = Math.round(rect.width * dpr);
-  canvas.height = Math.round(rect.height * dpr);
+  canvas.width = Math.round(g3dState.canvasW * dpr);
+  canvas.height = Math.round(g3dState.canvasH * dpr);
 }
 
 function g3dRenderTypeChips() {
@@ -1055,7 +1321,7 @@ function g3dRenderTypeChips() {
     const on = g3dState.enabledTypes.has(t);
     return `
       <button type="button" class="g3d-chip ${on ? "active" : "dimmed"}" data-type="${t}">
-        <span class="g3d-chip-dot" style="background:${m.color};box-shadow:0 0 7px rgba(${m.rgb},0.65);"></span>
+        <span class="g3d-chip-dot" style="background:${m.color};"></span>
         <span>${m.label}</span>
         <span class="g3d-chip-cnt">${cnt}</span>
       </button>`;
@@ -1129,7 +1395,7 @@ function g3dRenderInspector() {
           <div class="g3d-neighbor-item" data-nid="${escapeHtml(h.id)}">
             <div class="g3d-neighbor-left">
               <span class="g3d-chip-dot" style="background:${col.hex};"></span>
-              <span class="g3d-neighbor-name" title="${escapeHtml(h.label)}">${escapeHtml(h.label)}</span>
+              <span class="g3d-neighbor-name" title="${escapeHtml(h.label)}">${escapeHtml(h._cleanLabel || h.label)}</span>
             </div>
             <span class="g3d-rel-tag">${escapeHtml(m.label)} · ${h.degree || 0}</span>
           </div>`;
@@ -1156,7 +1422,7 @@ function g3dRenderInspector() {
   }
   if (ts) badges.push(`<span class="g3d-pill">${escapeHtml(ts)}</span>`);
   document.getElementById("g3dDetailBadges").innerHTML = badges.join("");
-  document.getElementById("g3dDetailTitle").textContent = node.label || node.id;
+  document.getElementById("g3dDetailTitle").textContent = node._cleanLabel || node.label || node.id;
   document.getElementById("g3dDetailSummary").textContent = node.summary || "无摘要说明";
 
   const extras = [];
@@ -1223,7 +1489,7 @@ function g3dRenderInspector() {
         <div class="g3d-neighbor-item" data-nid="${escapeHtml(nb.id)}">
           <div class="g3d-neighbor-left">
             <span class="g3d-chip-dot" style="background:${nbCol.hex};"></span>
-            <span class="g3d-neighbor-name" title="${escapeHtml(nb.label)}">${escapeHtml(nb.label)}</span>
+            <span class="g3d-neighbor-name" title="${escapeHtml(nb.label)}">${escapeHtml(nb._cleanLabel || nb.label)}</span>
           </div>
           <span class="g3d-rel-tag ${e.is_invalidated ? "invalid" : ""}">${e.is_invalidated ? "已失效 · " : ""}${escapeHtml(relTxt)}</span>
         </div>`;
@@ -1237,7 +1503,7 @@ function g3dRenderInspector() {
 async function loadGraph3dData(reseed) {
   g3dState.loading = true;
   const foot = document.getElementById("g3dFooterStatus");
-  if (foot) foot.textContent = "正在加载图谱数据…";
+  if (foot) foot.textContent = "正在加载全息图谱数据…";
   try {
     const qs = new URLSearchParams();
     if (g3dState.scope) qs.set("scope", g3dState.scope);
@@ -1253,7 +1519,7 @@ async function loadGraph3dData(reseed) {
     g3dRenderTypeChips();
     g3dRebuildVisibleGraph(reseed);
     if (reseed) g3dResetCamera();
-    if (foot) foot.textContent = `3D 引擎就绪 · 共 ${g3dState.stats?.total_nodes ?? g3dState.nodes.length} 节点`;
+    if (foot) foot.textContent = `HOLO-GRID 3D 就绪 · 共 ${g3dState.stats?.total_nodes ?? g3dState.nodes.length} 节点`;
   } catch (err) {
     if (foot) foot.textContent = `加载失败：${err.message}`;
   } finally {
@@ -1273,7 +1539,7 @@ function initGraph3dBindings() {
   }
   window.addEventListener("resize", g3dResizeCanvas);
 
-  canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
+  stage.addEventListener("contextmenu", (ev) => ev.preventDefault());
 
   canvas.addEventListener("mousedown", (ev) => {
     const rect = canvas.getBoundingClientRect();
@@ -1313,18 +1579,18 @@ function initGraph3dBindings() {
         g3dState.cam.targetTy -= dy * panScale;
       } else {
         g3dState.cam.targetYaw += dx * 0.0075;
-        g3dState.cam.targetPitch = Math.max(-1.42, Math.min(1.42, g3dState.cam.targetPitch + dy * 0.0075));
+        g3dState.cam.targetPitch = Math.max(-1.38, Math.min(1.38, g3dState.cam.targetPitch + dy * 0.0075));
       }
       g3dUpdateTooltip(null);
       return;
     }
 
-    if (x >= 0 && y >= 0 && x <= g3dState.canvasW && y <= g3dState.canvasH) {
+    if (ev.target === canvas && x >= 0 && y >= 0 && x <= g3dState.canvasW && y <= g3dState.canvasH) {
       const hit = g3dPickNodeAt(x, y);
       g3dState.hoveredId = hit ? hit.node.id : null;
       canvas.classList.toggle("hovering", Boolean(hit));
       g3dUpdateTooltip(hit, x, y);
-    } else {
+    } else if (ev.target === canvas) {
       g3dState.hoveredId = null;
       canvas.classList.remove("hovering");
       g3dUpdateTooltip(null);
@@ -1335,7 +1601,7 @@ function initGraph3dBindings() {
     if (!g3dState.pointer.down) return;
     g3dState.pointer.down = false;
     canvas.classList.remove("dragging");
-    if (!g3dState.pointer.moved && ev.button === 0) {
+    if (!g3dState.pointer.moved && ev.button === 0 && ev.target === canvas) {
       const rect = canvas.getBoundingClientRect();
       const x = ev.clientX - rect.left;
       const y = ev.clientY - rect.top;
@@ -1359,10 +1625,11 @@ function initGraph3dBindings() {
     }
   });
 
-  canvas.addEventListener("wheel", (ev) => {
+  stage.addEventListener("wheel", (ev) => {
+    if (ev.target.closest(".g3d-hud-panel")) return;
     ev.preventDefault();
     const factor = ev.deltaY > 0 ? 1.12 : 0.89;
-    g3dState.cam.targetDist = Math.max(140, Math.min(1500, g3dState.cam.targetDist * factor));
+    g3dState.cam.targetDist = Math.max(150, Math.min(1500, g3dState.cam.targetDist * factor));
   }, { passive: false });
 
   // Search box
@@ -1403,6 +1670,12 @@ function initGraph3dBindings() {
   lblBtn.addEventListener("click", () => {
     g3dState.showLabels = !g3dState.showLabels;
     lblBtn.classList.toggle("active", g3dState.showLabels);
+  });
+
+  const pilBtn = document.getElementById("g3dPillarBtn");
+  pilBtn.addEventListener("click", () => {
+    g3dState.showPillars = !g3dState.showPillars;
+    pilBtn.classList.toggle("active", g3dState.showPillars);
   });
 
   const invBtn = document.getElementById("g3dInvalidBtn");
