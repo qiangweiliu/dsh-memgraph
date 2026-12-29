@@ -139,9 +139,27 @@ class LocalHTTPDaemon:
                 session_id = self._extract_session_id(qs)
                 try:
                     if parsed.path in {"/", "/ui"}:
-                        self._send_html(HTTPStatus.OK, render_flow_ui_html())
+                        default_view = qs.get("view", ["flow"])[0]
+                        self._send_html(HTTPStatus.OK, render_flow_ui_html(default_view=default_view))
+                    elif parsed.path == "/graph3d":
+                        self._send_html(HTTPStatus.OK, render_flow_ui_html(default_view="graph3d"))
+                    elif parsed.path == "/graph-data":
+                        scope = qs.get("scope", [None])[0]
+                        project_id = qs.get("project_id", [None])[0]
+                        inc_inv_raw = str(qs.get("include_invalidated", ["0"])[0]).strip().lower()
+                        include_invalidated = inc_inv_raw in {"1", "true", "yes"}
+                        max_nodes = int(qs.get("max_nodes", ["320"])[0])
+                        self._send_json(
+                            HTTPStatus.OK,
+                            plugin.export_graph_data(
+                                scope=scope,
+                                project_id=project_id,
+                                include_invalidated=include_invalidated,
+                                max_nodes=max_nodes,
+                            ),
+                        )
                     elif parsed.path == "/health":
-                        self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.2.1"})
+                        self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.2.2"})
                     elif parsed.path == "/settings":
                         self._send_json(HTTPStatus.OK, plugin.get_settings())
                     elif parsed.path == "/token-usage":

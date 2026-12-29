@@ -100,13 +100,40 @@ class TestExecutionFlowUIAndSSE(unittest.TestCase):
                 host, port = daemon.start(background=True)
                 base = f"http://{host}:{port}"
                 try:
-                    # 1. GET /ui returns interactive SVG dashboard
+                    # 1. GET /ui returns interactive Flow + 3D Graph dashboard (100% offline, zero CDN)
                     with urllib.request.urlopen(f"{base}/ui", timeout=5) as r:
                         html = r.read().decode("utf-8")
                         self.assertIn("flowSvg", html)
+                        self.assertIn("graph3dCanvas", html)
+                        self.assertIn("tabGraph3d", html)
                         self.assertIn("EventSource", html)
                         self.assertIn("/events", html)
                         self.assertIn("dsh-memgraph:toggle-dock", html)
+                        self.assertNotIn("unpkg.com", html)
+                        self.assertNotIn("jsdelivr.net", html)
+                        self.assertNotIn("cdnjs.cloudflare.com", html)
+
+                    # 1b. GET /graph3d defaults to the 3D Knowledge Graph view
+                    with urllib.request.urlopen(f"{base}/graph3d", timeout=5) as r:
+                        g3d_html = r.read().decode("utf-8")
+                        self.assertIn('DEFAULT_VIEW = "graph3d"', g3d_html)
+                        self.assertIn("graph3dCanvas", g3d_html)
+
+                    # 1c. GET /graph-data returns structured nodes, edges, and stats
+                    with urllib.request.urlopen(f"{base}/graph-data?include_invalidated=1", timeout=5) as r:
+                        gd = json.loads(r.read().decode("utf-8"))
+                        self.assertGreater(len(gd["nodes"]), 0)
+                        self.assertGreater(len(gd["edges"]), 0)
+                        self.assertIn("by_type", gd["stats"])
+                        self.assertIn("by_scope", gd["stats"])
+                        sample_node = gd["nodes"][0]
+                        self.assertIn("id", sample_node)
+                        self.assertIn("type", sample_node)
+                        self.assertIn("degree", sample_node)
+
+                    with urllib.request.urlopen(f"{base}/graph-data?scope=local", timeout=5) as r:
+                        gd_local = json.loads(r.read().decode("utf-8"))
+                        self.assertTrue(all(n["scope"] == "local" for n in gd_local["nodes"]))
 
                     # 2. GET /status & /traces
                     with urllib.request.urlopen(f"{base}/status", timeout=5) as r:

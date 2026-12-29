@@ -1446,6 +1446,8 @@ export function apply(ctx, config = {}) {
       '/traces',
       '/events',
       '/ui',
+      '/graph3d',
+      '/graph-data',
       '/stats',
       '/days',
       '/detail',
@@ -1463,7 +1465,7 @@ export function apply(ctx, config = {}) {
           path: `/memgraph${subPath}`,
           handler: async (request, response) => {
             const ok = await ensureDaemon();
-            if (!ok && subPath === '/ui') {
+            if (!ok && (subPath === '/ui' || subPath === '/graph3d')) {
               response.writeHead(503, { 'Content-Type': 'text/html; charset=utf-8' });
               response.end(renderDaemonDiagnosticHtml({
                 daemonUrl,

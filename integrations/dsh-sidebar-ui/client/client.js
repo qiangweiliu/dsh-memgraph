@@ -65,15 +65,27 @@ window.__ModuleLoader__.load({
           position: fixed; inset: 0; z-index: 2147483000;
           background: rgba(8, 8, 10, 0.76); backdrop-filter: blur(6px);
           display: flex; align-items: center; justify-content: center;
-          padding: 20px;
+          padding: 20px; box-sizing: border-box;
+        }
+        .dsh-mg-backdrop.docked {
+          background: transparent; backdrop-filter: none;
+          justify-content: flex-end; align-items: stretch;
+          padding: 0; pointer-events: none;
         }
         .dsh-mg-modal {
-          width: min(1240px, 94vw); height: min(820px, 90vh);
+          width: min(1280px, 94vw); height: min(840px, 90vh);
           background: #131316; border: 1px solid rgba(255, 255, 255, 0.14);
           border-radius: 14px; box-shadow: 0 28px 80px rgba(0, 0, 0, 0.72);
           display: flex; flex-direction: column; overflow: hidden;
+          box-sizing: border-box; pointer-events: auto;
+        }
+        .dsh-mg-modal.docked {
+          width: min(680px, 48vw); height: 100vh; max-height: 100vh;
+          border-radius: 0; border-right: none; border-top: none; border-bottom: none;
+          box-shadow: -16px 0 48px rgba(0, 0, 0, 0.62);
         }
         .dsh-mg-bar {
+          flex: 0 0 auto;
           display: flex; align-items: center; justify-content: space-between;
           padding: 10px 16px; background: #18181c;
           border-bottom: 1px solid rgba(255, 255, 255, 0.08);
@@ -90,15 +102,19 @@ window.__ModuleLoader__.load({
           background: rgba(91, 155, 255, 0.14);
         }
         .dsh-mg-iframe-wrap {
-          position: relative; flex: 1; width: 100%; height: 100%;
-          background: #131316; display: flex; flex-direction: column;
+          position: relative; flex: 1 1 0%; min-height: 0; width: 100%;
+          background: #131316; overflow: hidden;
         }
         .dsh-mg-loading {
           position: absolute; inset: 0; z-index: 2;
           display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
           background: #131316; color: rgba(255, 255, 255, 0.72); font-size: 13px;
         }
-        .dsh-mg-iframe { width: 100%; height: 100%; border: none; flex: 1; background: #131316; }
+        .dsh-mg-iframe {
+          position: absolute; top: 0; left: 0; right: 0; bottom: 0;
+          width: 100% !important; height: 100% !important; min-height: 100%;
+          border: 0; display: block; background: #131316;
+        }
         @keyframes dshMgPulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(1.25); } }
       `;
       document.head.appendChild(style);
@@ -198,6 +214,8 @@ window.__ModuleLoader__.load({
     function FlowModal({ open, onClose }) {
       const [reloadSeq, setReloadSeq] = React.useState(0);
       const [loaded, setLoaded] = React.useState(false);
+      const [docked, setDocked] = React.useState(false);
+      const iframeRef = React.useRef(null);
 
       React.useEffect(() => {
         if (open) setLoaded(false);
@@ -208,8 +226,26 @@ window.__ModuleLoader__.load({
         const onKey = (ev) => {
           if (ev.key === 'Escape') onClose();
         };
+        const onMsg = (ev) => {
+          if (ev?.data?.type === 'dsh-memgraph:toggle-dock') {
+            setDocked((prev) => {
+              const next = !prev;
+              try {
+                iframeRef.current?.contentWindow?.postMessage(
+                  { type: 'dsh-memgraph:dock-state', docked: next },
+                  '*',
+                );
+              } catch { /* noop */ }
+              return next;
+            });
+          }
+        };
         window.addEventListener('keydown', onKey);
-        return () => window.removeEventListener('keydown', onKey);
+        window.addEventListener('message', onMsg);
+        return () => {
+          window.removeEventListener('keydown', onKey);
+          window.removeEventListener('message', onMsg);
+        };
       }, [open, onClose]);
 
       if (!open) return null;
@@ -223,18 +259,22 @@ window.__ModuleLoader__.load({
       const modalNode = h(
         'div',
         {
-          className: 'dsh-mg-backdrop',
+          className: docked ? 'dsh-mg-backdrop docked' : 'dsh-mg-backdrop',
           onClick: (ev) => {
-            if (ev.target === ev.currentTarget) onClose();
+            if (!docked && ev.target === ev.currentTarget) onClose();
           },
         },
         h(
           'div',
-          { className: 'dsh-mg-modal', role: 'dialog', 'aria-label': 'dsh-memgraph 实时执行流程' },
+          {
+            className: docked ? 'dsh-mg-modal docked' : 'dsh-mg-modal',
+            role: 'dialog',
+            'aria-label': 'dsh-memgraph 全局记忆图谱',
+          },
           h(
             'div',
             { className: 'dsh-mg-bar' },
-            h('span', null, 'dsh-memgraph · 全局记忆图谱实时执行流程'),
+            h('span', null, 'dsh-memgraph · 全局记忆图谱'),
             h(
               'div',
               { className: 'dsh-mg-bar-actions' },
@@ -270,11 +310,20 @@ window.__ModuleLoader__.load({
               ? h('div', { className: 'dsh-mg-loading' }, '正在连接本地记忆图谱引擎…')
               : null,
             h('iframe', {
+              ref: iframeRef,
               key: reloadSeq,
               className: 'dsh-mg-iframe',
               src: uiUrl,
-              title: 'dsh-memgraph 实时执行流程',
-              onLoad: () => setLoaded(true),
+              title: 'dsh-memgraph 全局记忆图谱',
+              onLoad: () => {
+                setLoaded(true);
+                try {
+                  iframeRef.current?.contentWindow?.postMessage(
+                    { type: 'dsh-memgraph:dock-state', docked },
+                    '*',
+                  );
+                } catch { /* noop */ }
+              },
             }),
           ),
         ),

@@ -150,7 +150,7 @@ def _offline_install_guide(version: str) -> str:
 本压缩包为 **100% 离线自包含安装包**（无需访问 PyPI 或 npm 仓库），已内置：
 - `src/dsh_memgraph/`：纯 Python 标准库核心源码（零强制第三方依赖）
 - `dsh_memgraph-{version}-py3-none-any.whl`：纯 Python Wheel 安装包（可离线 `pip install --no-index --no-deps`）
-- `integrations/dsh-sidebar-ui/`：DeepSeek Harness (dsh) 原生插件（9 个工具 + 25 个代理路由 + 实时执行流侧栏 UI）
+- `integrations/dsh-sidebar-ui/`：DeepSeek Harness (dsh) 原生插件（9 个工具 + 27 个代理路由 + 实时执行流与 3D 关系图谱侧栏 UI）
 - `scripts/install-offline.ps1`（Windows 一键安装）与 `scripts/install-offline.sh`（Linux/macOS 一键安装）
 
 ## 环境要求
@@ -281,9 +281,10 @@ def main() -> int:
         f"## dsh-memgraph v{version} — 离线安装包\n\n"
         "基于 **六边形架构（Ports & Adapters）+ CQRS 三通道分离 + 双时态知识图谱** 的 DeepSeek Harness (`dsh`) 全局记忆插件。"
         "纯 Python 3.10+ 标准库与 SQLite（WAL + 原生 FTS5 + 本地双语向量表），**零强制外部依赖，支持 100% 离线安装运行**。\n\n"
-        "### 核心特性（v0.2.1 离线免依赖与 UI 修复）\n"
-        "- **修复离线白屏**：侧栏弹窗改走同源代理 `/memgraph/ui`（自动拉起守护进程且规避 Electron 跨源 CSP 拦截），前端全量接口自适应 `/memgraph` 前缀；启动异常时展示深色诊断面板（含 Python 路径、stderr 与一键重试），绝不白屏。\n"
-        "- **零手动依赖安装**：插件自动复用 DeepSeek Harness 内置的 Python 3.12 与 Node v24 原生 `zlib.zstdDecompressSync`（通过本地桥接免装 `zstandard`），并将完整 `dsh_memgraph` 后端源码内置到 `dsh-sidebar-ui` 插件包内，**单文件 `.tgz` 即可 100% 离线零依赖运行**。\n"
+        "### 核心特性（v0.2.2 UI 布局修复 + 离线 3D 关系图谱副页面）\n"
+        "- **修复弹窗高度塌陷与原生滚动条异常**：将内嵌 `<iframe>` 容器改为绝对定位铺满父容器并补齐全链路 `min-height: 0`，彻底解决 Electron 弹窗内页面被压扁为 ~150px 的问题；新增统一暗炭细滚动条，并完整打通「停靠右侧栏 / 切回弹窗」双向切换。\n"
+        "- **新增 100% 离线 3D 关系图谱副页面**：顶栏一键切换「执行流程｜3D 关系图谱」（亦可直访 `/memgraph/graph3d`）。零外部 CDN、纯原生 Canvas2D 真 3D 力导向引擎，统一暗炭霓虹视觉风格，支持左键旋转、滚轮缩放、右键/Shift 平移、点击聚焦一跳邻域、双击平滑飞近、搜索定位、全局/局部作用域与 7 类节点过滤、双时态失效边虚线展示，以及右侧节点详情检视与事件原文切片回查。\n"
+        "- **零手动依赖安装与离线免白屏**：侧栏弹窗走同源代理 `/memgraph/ui`；插件自动复用 DeepSeek Harness 内置 Python 3.12 与 Node v24 原生 `zlib.zstdDecompressSync`（免装 `zstandard`），并将完整 `dsh_memgraph` 后端源码内置到 `dsh-sidebar-ui` 插件包内，**单文件 `.tgz` 即可 100% 离线零依赖运行**。\n"
         "- **四层职责清晰收敛**：L1A 事件级总结（精确到 `HH:MM`、`pitfalls` 踩坑记录、`process_steps` 排查/参数过程、隐式偏好与负向纠偏自动提权）"
         "+ L1B 实时目录/项目拓扑（自动排除自身 `data/` 目录）+ L2 双时态全局/局部图谱（含只读 Git 提交里程碑桥接）"
         "+ L4 两级裁决与三路 RRF（`PPR + FTS5 + 256 维本地双语特征向量`）。\n"

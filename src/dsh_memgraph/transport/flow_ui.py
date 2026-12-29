@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 
-def render_flow_ui_html() -> str:
-    """Clean, strict top-to-bottom vertical execution flow visualizer with charcoal mode-reactive palette."""
-    return r"""<!DOCTYPE html>
+from dsh_memgraph.transport.graph_3d_ui import GRAPH_3D_CSS, GRAPH_3D_HTML, GRAPH_3D_JS
+
+
+def render_flow_ui_html(default_view: str = "flow") -> str:
+    """Clean, strict top-to-bottom vertical execution flow visualizer + 3D Knowledge Graph sub-page."""
+    initial_view = "graph3d" if str(default_view or "").strip().lower() == "graph3d" else "flow"
+    html = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
@@ -42,7 +46,11 @@ def render_flow_ui_html() -> str:
   body[data-theme="green"]  { --accent: #42d9a8; --accent-rgb: 66, 217, 168; }
   body[data-theme="violet"] { --accent: #b67dff; --accent-rgb: 182, 125, 255; }
 
-  * { box-sizing: border-box; }
+  * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.18) transparent; }
+  *::-webkit-scrollbar { width: 7px; height: 7px; }
+  *::-webkit-scrollbar-track { background: transparent; }
+  *::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.16); border-radius: 999px; }
+  *::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.28); }
   html, body {
     margin: 0; padding: 0; height: 100%; width: 100%;
     background: var(--bg-base); color: var(--text-primary);
@@ -51,7 +59,7 @@ def render_flow_ui_html() -> str:
     -webkit-font-smoothing: antialiased;
   }
 
-  .app { display: flex; flex-direction: column; height: 100vh; }
+  .app { display: flex; flex-direction: column; height: 100%; width: 100%; overflow: hidden; }
 
   header {
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
@@ -109,7 +117,7 @@ def render_flow_ui_html() -> str:
   .progress-track { height: 2.5px; width: 100%; background: rgba(255,255,255,0.05); flex-shrink: 0; }
   .progress-fill { height: 100%; width: 0%; background: var(--accent); box-shadow: 0 0 10px var(--accent-glow); transition: width 0.25s ease, background 0.35s ease; }
 
-  .main { display: grid; grid-template-columns: 1fr 330px; flex: 1; min-height: 0; }
+  .main { display: grid; grid-template-columns: 1fr 330px; flex: 1 1 0%; min-height: 0; overflow: hidden; }
   @media (max-width: 900px) {
     .main { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) minmax(0, 42vh); }
     .primary-col { border-right: none; border-bottom: 1px solid var(--hairline); }
@@ -284,8 +292,8 @@ def render_flow_ui_html() -> str:
   }
 
   /* Right Control & History Sidebar */
-  .side { display: flex; flex-direction: column; min-height: 0; background: var(--bg-surface); }
-  .side-scroll { flex: 1; overflow-y: auto; }
+  .side { display: flex; flex-direction: column; min-height: 0; overflow: hidden; background: var(--bg-surface); }
+  .side-scroll { flex: 1 1 0%; min-height: 0; overflow-y: auto; }
   .card { padding: 14px 16px; border-bottom: 1px solid var(--hairline); }
   .section-label {
     display: flex; align-items: center; justify-content: space-between;
@@ -366,6 +374,7 @@ def render_flow_ui_html() -> str:
   @keyframes dash { to { stroke-dashoffset: -18; } }
   @keyframes pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(1.25); } }
   @keyframes spin { to { transform: rotate(360deg); } }
+  /*__GRAPH_3D_CSS__*/
 </style>
 </head>
 <body data-theme="idle">
@@ -380,6 +389,13 @@ def render_flow_ui_html() -> str:
       </span>
       <span class="brand-title">dsh-memgraph</span>
       <span id="modeChip" class="mode-chip">待命中</span>
+      <nav class="view-tabs" role="tablist" aria-label="视图切换">
+        <button id="tabFlow" class="view-tab active" type="button" role="tab">执行流程</button>
+        <button id="tabGraph3d" class="view-tab" type="button" role="tab">
+          <span>3D 关系图谱</span>
+          <span id="graphTabBadge" class="view-tab-badge">0</span>
+        </button>
+      </nav>
     </div>
     <div class="header-right">
       <select id="sessionSelect" class="session-select" title="按会话过滤实时执行流">
@@ -395,7 +411,7 @@ def render_flow_ui_html() -> str:
 
   <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
 
-  <div class="main">
+  <div id="flowMainPane" class="main">
     <main class="primary-col">
       <section class="hero-banner">
         <div class="hero-left">
@@ -563,6 +579,7 @@ def render_flow_ui_html() -> str:
       </div>
     </aside>
   </div>
+  <!--__GRAPH_3D_HTML__-->
 </div>
 
 <script>
@@ -603,12 +620,18 @@ const params = new URLSearchParams(window.location.search);
 let activeSessionId = (params.get("session_id") || "").trim();
 let knownSessions = new Set(activeSessionId ? [activeSessionId] : []);
 const embeddedMode = params.get("embedded") || "standalone";
+const DEFAULT_VIEW = "__DEFAULT_VIEW__";
 const sessionSelect = document.getElementById("sessionSelect");
 const dockBtn = document.getElementById("dockBtn");
 if (embeddedMode === "dock") dockBtn.textContent = "切回弹窗";
 else if (embeddedMode === "standalone") dockBtn.style.display = "none";
 dockBtn.addEventListener("click", () => {
   window.parent.postMessage({ type: "dsh-memgraph:toggle-dock", current: embeddedMode }, "*");
+});
+window.addEventListener("message", (ev) => {
+  if (ev && ev.data && ev.data.type === "dsh-memgraph:dock-state") {
+    dockBtn.textContent = ev.data.docked ? "切回弹窗" : "停靠右侧栏";
+  }
 });
 
 function syncSessionOptions() {
@@ -949,6 +972,12 @@ function connectSSE() {
       } else if (msg.event === "run_started" || msg.event === "run_finished") {
         upsertRun(msg.run);
         renderAll();
+        if (msg.event === "run_finished" && msg.run && (msg.run.pipeline === "sync" || msg.run.pipeline === "consolidate")) {
+          loadGraphBadgeStats();
+          if (typeof loadGraph3dData === "function" && g3dState.loadedOnce) {
+            loadGraph3dData(false);
+          }
+        }
       } else if (msg.event === "stage_updated" && msg.run_id && runsById[msg.run_id]) {
         const run = runsById[msg.run_id];
         run.current_stage_id = msg.current_stage_id;
@@ -1102,12 +1131,34 @@ document.getElementById("resetTokenBtn").addEventListener("click", async () => {
   } catch (_) {}
 });
 
+async function loadGraphBadgeStats() {
+  try {
+    const res = await fetch(`${API_BASE}/stats`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const badge = document.getElementById("graphTabBadge");
+    if (badge && data && data.total_nodes != null) {
+      badge.textContent = String(data.total_nodes);
+    }
+  } catch (_) {}
+}
+
+/*__GRAPH_3D_JS__*/
+
 syncSessionOptions();
 renderAll();
 connectSSE();
 loadStorageSettings();
 loadTokenUsage();
+loadGraphBadgeStats();
+setActiveView(params.get("view") || DEFAULT_VIEW);
 </script>
 </body>
 </html>
 """
+    return (
+        html.replace("/*__GRAPH_3D_CSS__*/", GRAPH_3D_CSS)
+        .replace("<!--__GRAPH_3D_HTML__-->", GRAPH_3D_HTML)
+        .replace("/*__GRAPH_3D_JS__*/", GRAPH_3D_JS)
+        .replace("__DEFAULT_VIEW__", initial_view)
+    )

@@ -854,3 +854,132 @@ class DshMemGraphPlugin:
             only_valid=only_valid,
             max_nodes=max_nodes,
         )
+
+    def export_graph_data(
+        self,
+        *,
+        scope: RelationScope | str | None = None,
+        project_id: str | None = None,
+        include_invalidated: bool = False,
+        max_nodes: int = 320,
+    ) -> dict[str, Any]:
+        """Return structured JSON nodes, edges, and summary counts for the interactive 3D Graph UI."""
+        parsed_scope: RelationScope | None = None
+        if isinstance(scope, RelationScope):
+            parsed_scope = scope
+        elif isinstance(scope, str) and scope.strip():
+            parsed_scope = RelationScope(scope.strip().lower())
+
+        all_nodes = self.container.graph_store.list_nodes(
+            scope=parsed_scope,
+            project_id=project_id or None,
+        )
+        all_edges = self.container.graph_store.list_edges(
+            scope=parsed_scope,
+            only_valid=not include_invalidated,
+            include_archived=False,
+        )
+
+        # Compute full graph degree map before capping so hub nodes are always preserved
+        node_map = {n.node_id: n for n in all_nodes}
+        valid_edges = [e for e in all_edges if e.source_id in node_map and e.target_id in node_map]
+        degree_map: dict[str, int] = {nid: 0 for nid in node_map}
+        for e in valid_edges:
+            degree_map[e.source_id] = degree_map.get(e.source_id, 0) + 1
+            degree_map[e.target_id] = degree_map.get(e.target_id, 0) + 1
+
+        type_priority = {
+            "project": 6,
+            "workspace": 5,
+            "community": 4,
+            "event": 3,
+            "day": 2,
+            "directory": 1,
+            "entity": 0,
+        }
+        cap = max(20, min(int(max_nodes), 800))
+        if len(all_nodes) > cap:
+            ranked_nodes = sorted(
+                all_nodes,
+                key=lambda n: (
+                    -type_priority.get(n.node_type.value, 0),
+                    -degree_map.get(n.node_id, 0),
+                    -n.importance_score,
+                    n.node_id,
+                ),
+            )[:cap]
+        else:
+            ranked_nodes = all_nodes
+
+        kept_ids = {n.node_id for n in ranked_nodes}
+        kept_edges = [e for e in valid_edges if e.source_id in kept_ids and e.target_id in kept_ids]
+
+        by_type: dict[str, int] = {}
+        by_scope: dict[str, int] = {}
+        nodes_payload: list[dict[str, Any]] = []
+        for n in ranked_nodes:
+            nt = n.node_type.value
+            sc = n.scope.value
+            by_type[nt] = by_type.get(nt, 0) + 1
+            by_scope[sc] = by_scope.get(sc, 0) + 1
+            props = n.properties or {}
+            nodes_payload.append(
+                {
+                    "id": n.node_id,
+                    "type": nt,
+                    "label": n.label,
+                    "scope": sc,
+                    "project_id": n.project_id,
+                    "day": n.day,
+                    "occurred_at": props.get("occurred_at") or None,
+                    "event_kind": props.get("event_kind") or None,
+                    "source_origin": props.get("source_origin") or None,
+                    "summary": n.summary_text[:360],
+                    "importance": round(n.importance_score, 3),
+                    "path": n.path_str,
+                    "pitfalls": list(props.get("pitfalls") or [])[:4],
+                    "process_steps": list(props.get("process_steps") or [])[:4],
+                    "decisions": list(props.get("decisions") or [])[:4],
+                    "related_paths": n.related_paths_list[:6],
+                    "aliases": list(n.aliases or [])[:6],
+                    "degree": degree_map.get(n.node_id, 0),
+                }
+            )
+
+        invalidated_count = 0
+        edges_payload: list[dict[str, Any]] = []
+        for e in kept_edges:
+            is_inv = bool(e.invalid_at)
+            if is_inv:
+                invalidated_count += 1
+            predicate = None
+            if isinstance(e.properties, dict) and e.properties.get("predicate"):
+                predicate = str(e.properties["predicate"])
+            edges_payload.append(
+                {
+                    "id": e.edge_id,
+                    "source": e.source_id,
+                    "target": e.target_id,
+                    "type": e.edge_type.value,
+                    "scope": e.scope.value,
+                    "weight": round(float(e.weight), 3),
+                    "valid_at": e.valid_at,
+                    "invalid_at": e.invalid_at,
+                    "is_invalidated": is_inv,
+                    "predicate": predicate,
+                }
+            )
+
+        return {
+            "nodes": nodes_payload,
+            "edges": edges_payload,
+            "stats": {
+                "total_nodes": len(all_nodes),
+                "total_edges": len(valid_edges),
+                "returned_nodes": len(nodes_payload),
+                "returned_edges": len(edges_payload),
+                "invalidated_edges": invalidated_count,
+                "by_type": by_type,
+                "by_scope": by_scope,
+            },
+        }
