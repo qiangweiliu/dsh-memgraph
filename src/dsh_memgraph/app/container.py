@@ -6,9 +6,11 @@ import threading
 from dataclasses import dataclass
 
 from dsh_memgraph.adapters.llm.openai_compat import (
+    LocalHashingEmbeddingAdapter,
     OpenAICompatEmbeddingAdapter,
     OpenAICompatLLMAdapter,
 )
+from dsh_memgraph.adapters.raw_memory.git_activity import GitWorkspaceActivityAdapter
 from dsh_memgraph.adapters.raw_memory.local_files import LocalFileMemoryAdapter
 from dsh_memgraph.adapters.storage.sqlite_bundle import SQLiteBundle
 from dsh_memgraph.adapters.storage.sqlite_directory import SQLiteDirectoryAdapter
@@ -31,6 +33,7 @@ from dsh_memgraph.domain.ports import (
     RawMemoryPort,
     SearchIndexPort,
     SummaryStorePort,
+    WorkspaceActivityPort,
 )
 from dsh_memgraph.graph.consolidation import ConsolidationPipeline
 from dsh_memgraph.graph.delta_builder import OnlineDeltaGraphBuilder
@@ -56,6 +59,7 @@ class AppContainer:
     llm: LLMPort
     embedding: EmbeddingPort
     watcher: FSWatcherPort
+    workspace_activity: WorkspaceActivityPort | None
     summarization: SummarizationService
     directory: DirectoryService
     delta_builder: OnlineDeltaGraphBuilder
@@ -81,6 +85,7 @@ def build_container(
     embedding: EmbeddingPort | None = None,
     watcher: FSWatcherPort | None = None,
     extractor: DayExtractorPort | None = None,
+    workspace_activity: WorkspaceActivityPort | None = None,
 ) -> AppContainer:
     """Assemble the complete v2 Hexagonal + CQRS dependency graph."""
     config.validate_isolation()
@@ -116,13 +121,21 @@ def build_container(
             session_id=u.get("session_id"),
         ),
     )
-    resolved_embedding = embedding or OpenAICompatEmbeddingAdapter(config.embedding)
+    if embedding is not None:
+        resolved_embedding: EmbeddingPort = embedding
+    elif config.embedding.is_ready():
+        resolved_embedding = OpenAICompatEmbeddingAdapter(config.embedding)
+    elif config.embedding.resolved_local_fallback():
+        resolved_embedding = LocalHashingEmbeddingAdapter()
+    else:
+        resolved_embedding = OpenAICompatEmbeddingAdapter(config.embedding)
     resolved_watcher = watcher or WatchdogWatcherAdapter(
         ignore_patterns=config.directory.ignore_patterns,
         max_depth=config.directory.max_depth,
         poll_interval_seconds=config.directory.poll_interval_seconds,
         prefer_watchdog=config.directory.prefer_watchdog,
     )
+    resolved_workspace_activity = workspace_activity or GitWorkspaceActivityAdapter()
 
     delta_builder = OnlineDeltaGraphBuilder(
         graph_store=resolved_graph,
@@ -169,6 +182,7 @@ def build_container(
         store=resolved_directory,
         watcher=resolved_watcher,
         on_delta=bus.publish,
+        excluded_paths=[str(config.plugin_data_path), str(config.raw_memory_path)],
     )
     retrieval = RetrievalService(
         config=config.arbitration,
@@ -197,6 +211,7 @@ def build_container(
         llm=resolved_llm,
         embedding=resolved_embedding,
         watcher=resolved_watcher,
+        workspace_activity=resolved_workspace_activity,
         summarization=summarization,
         directory=directory,
         delta_builder=delta_builder,

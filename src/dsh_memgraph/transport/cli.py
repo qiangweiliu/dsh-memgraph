@@ -82,6 +82,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--include-invalidated", action="store_true")
     p_export.add_argument("--max-nodes", type=int, default=40)
 
+    p_exp_bundle = sub.add_parser("export-bundle", help="Export a portable cross-PC memory bundle JSON.")
+    p_exp_bundle.add_argument("--out", default=None, help="Output JSON file path (prints JSON to stdout if omitted)")
+
+    p_imp_bundle = sub.add_parser("import-bundle", help="Import and idempotently merge a portable memory bundle JSON.")
+    p_imp_bundle.add_argument("path", help="Path to portable bundle JSON file")
+
+    p_audit = sub.add_parser("audit", help="Show physically isolated recall audit log (recent queries).")
+    p_audit.add_argument("--limit", type=int, default=20)
+
     p_mcp = sub.add_parser("mcp", help="Run zero-dependency stdio MCP server (embedded or --daemon-url proxy).")
     p_mcp.add_argument(
         "--daemon-url",
@@ -218,6 +227,18 @@ def main(argv: list[str] | None = None) -> int:
                     max_nodes=args.max_nodes,
                 )
             )
+            return 0
+
+        if args.command == "export-bundle":
+            print(json.dumps(plugin.export_portable_bundle(output_path=args.out), ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "import-bundle":
+            print(json.dumps(plugin.import_portable_bundle(args.path), ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "audit":
+            print(json.dumps(plugin.list_recall_audit(limit=args.limit), ensure_ascii=False, indent=2))
             return 0
 
         if args.command == "mcp":

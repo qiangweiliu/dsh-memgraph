@@ -47,15 +47,31 @@ class DirectoryService:
         store: DirectoryStorePort,
         watcher: FSWatcherPort | None = None,
         on_delta: DirectoryDeltaPublisher | None = None,
+        excluded_paths: list[str] | None = None,
     ) -> None:
         self.config = config
         self.store = store
         self.watcher = watcher
         self._on_delta = on_delta
+        self._excluded_paths: list[Path] = [
+            Path(p).expanduser().resolve() for p in (excluded_paths or []) if str(p).strip()
+        ]
         self._coalescer = DirectoryEventCoalescer(
             debounce_ms=config.debounce_ms,
             on_flush=self.apply_coalesced_items,
         )
+
+    def _is_excluded(self, candidate: Path) -> bool:
+        if not self._excluded_paths:
+            return False
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = candidate
+        for ex in self._excluded_paths:
+            if resolved == ex or ex in resolved.parents:
+                return True
+        return False
 
     def scan_all(self, cancel_token: CancellationToken | None = None) -> dict[str, Any]:
         """Full reconciliation scan across all configured watch_roots."""
@@ -115,7 +131,7 @@ class DirectoryService:
         for item in items:
             root = Path(item.root_path).resolve()
             target = Path(item.path)
-            if should_ignore_path(target, root, self.config.ignore_patterns):
+            if self._is_excluded(target) or should_ignore_path(target, root, self.config.ignore_patterns):
                 continue
 
             if item.kind == DirectoryChangeKind.MOVED and item.dest_path:
@@ -225,6 +241,7 @@ class DirectoryService:
                 d
                 for d in dirnames
                 if not should_ignore_name(d, cur_patterns)
+                and not self._is_excluded(current / d)
                 and depth < self.config.max_depth
             ]
             active_paths.add(current_str)

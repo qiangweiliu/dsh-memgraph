@@ -114,13 +114,32 @@ class SQLiteBundle:
             # Forward-compatible schema evolution for event quality & transparency metadata
             for col_ddl in (
                 "ALTER TABLE memory_events ADD COLUMN event_kind TEXT NOT NULL DEFAULT 'task'",
+                "ALTER TABLE memory_events ADD COLUMN source_origin TEXT NOT NULL DEFAULT 'user_fact'",
                 "ALTER TABLE memory_events ADD COLUMN source_turns INTEGER NOT NULL DEFAULT 1",
                 "ALTER TABLE memory_events ADD COLUMN confidence REAL NOT NULL DEFAULT 0.8",
+                "ALTER TABLE memory_events ADD COLUMN pitfalls_json TEXT NOT NULL DEFAULT '[]'",
+                "ALTER TABLE memory_events ADD COLUMN process_steps_json TEXT NOT NULL DEFAULT '[]'",
             ):
                 try:
                     conn.execute(col_ddl)
                 except sqlite3.OperationalError:
                     pass
+            # Physically isolated recall audit log (tracks what the user reviewed without polluting memory_events)
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS recall_audit (
+                    audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    session_id TEXT,
+                    query TEXT NOT NULL,
+                    strategy TEXT NOT NULL,
+                    detected_days_json TEXT NOT NULL DEFAULT '[]',
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    top_event_ids_json TEXT NOT NULL DEFAULT '[]'
+                );
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_recall_audit_ts ON recall_audit(timestamp DESC);")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS directories (

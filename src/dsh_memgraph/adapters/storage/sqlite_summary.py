@@ -93,11 +93,12 @@ class SQLiteSummaryAdapter(SummaryStorePort):
                     """
                     INSERT INTO memory_events (
                         event_id, day, title, summary, occurred_at, importance,
-                        event_kind, source_turns, confidence,
-                        decisions_json, fact_claims_json, entities_json, related_paths_json,
+                        event_kind, source_origin, source_turns, confidence,
+                        decisions_json, pitfalls_json, process_steps_json,
+                        fact_claims_json, entities_json, related_paths_json,
                         provenance_json, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         ev.event_id,
@@ -107,9 +108,12 @@ class SQLiteSummaryAdapter(SummaryStorePort):
                         ev.occurred_at,
                         ev.importance,
                         ev.event_kind,
+                        ev.source_origin,
                         ev.source_turns,
                         ev.confidence,
                         json.dumps(ev.decisions, ensure_ascii=False),
+                        json.dumps(ev.pitfalls, ensure_ascii=False),
+                        json.dumps(ev.process_steps, ensure_ascii=False),
                         json.dumps([c.to_dict() for c in ev.fact_claims], ensure_ascii=False),
                         json.dumps(ev.entities, ensure_ascii=False),
                         json.dumps(ev.related_paths, ensure_ascii=False),
@@ -173,9 +177,12 @@ class SQLiteSummaryAdapter(SummaryStorePort):
             occurred_at=row["occurred_at"],
             importance=float(row["importance"]),
             event_kind=str(row["event_kind"]) if "event_kind" in keys else "task",
+            source_origin=str(row["source_origin"]) if "source_origin" in keys else "user_fact",
             source_turns=int(row["source_turns"]) if "source_turns" in keys else 1,
             confidence=float(row["confidence"]) if "confidence" in keys else 0.8,
             decisions=json.loads(row["decisions_json"]),
+            pitfalls=json.loads(row["pitfalls_json"]) if "pitfalls_json" in keys else [],
+            process_steps=json.loads(row["process_steps_json"]) if "process_steps_json" in keys else [],
             fact_claims=[FactClaim.from_dict(c) for c in json.loads(row["fact_claims_json"])],
             entities=json.loads(row["entities_json"]),
             related_paths=json.loads(row["related_paths_json"]),
@@ -183,3 +190,55 @@ class SQLiteSummaryAdapter(SummaryStorePort):
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
+
+    def record_recall_audit(self, entry: dict) -> None:
+        now = str(entry.get("timestamp") or utc_now_iso())
+        with self._b.write_transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO recall_audit (
+                    timestamp, session_id, query, strategy,
+                    detected_days_json, hit_count, top_event_ids_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now,
+                    entry.get("session_id"),
+                    str(entry.get("query") or "")[:300],
+                    str(entry.get("strategy") or "global"),
+                    json.dumps(list(entry.get("detected_days") or []), ensure_ascii=False),
+                    int(entry.get("hit_count", 0)),
+                    json.dumps(list(entry.get("top_event_ids") or [])[:8], ensure_ascii=False),
+                ),
+            )
+            # Keep bounded ring buffer of latest 200 audit rows
+            conn.execute(
+                """
+                DELETE FROM recall_audit
+                WHERE audit_id NOT IN (
+                    SELECT audit_id FROM recall_audit ORDER BY audit_id DESC LIMIT 200
+                )
+                """
+            )
+
+    def list_recall_audit(self, limit: int = 30) -> list[dict]:
+        lim = max(1, min(200, int(limit)))
+        with self._b.lock:
+            rows = self._b.conn.execute(
+                "SELECT * FROM recall_audit ORDER BY audit_id DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+            return [
+                {
+                    "audit_id": int(r["audit_id"]),
+                    "timestamp": r["timestamp"],
+                    "session_id": r["session_id"],
+                    "query": r["query"],
+                    "strategy": r["strategy"],
+                    "detected_days": json.loads(r["detected_days_json"]),
+                    "hit_count": int(r["hit_count"]),
+                    "top_event_ids": json.loads(r["top_event_ids_json"]),
+                }
+                for r in rows
+            ]

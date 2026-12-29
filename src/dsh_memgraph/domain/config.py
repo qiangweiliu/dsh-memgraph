@@ -81,6 +81,7 @@ class LLMConfig:
 @dataclass
 class EmbeddingConfig:
     enabled: bool = False
+    local_fallback: bool = False
     api_base: str = "https://api.openai.com/v1"
     api_key: str | None = None
     model: str = "text-embedding-3-small"
@@ -88,6 +89,14 @@ class EmbeddingConfig:
 
     def resolved_api_key(self) -> str | None:
         return self.api_key or os.environ.get("DSH_MEMGRAPH_API_KEY") or os.environ.get("OPENAI_API_KEY")
+
+    def resolved_local_fallback(self) -> bool:
+        env_flag = os.environ.get("DSH_MEMGRAPH_LOCAL_EMBEDDING", "").strip().lower()
+        if env_flag in {"1", "true", "yes", "on"}:
+            return True
+        if env_flag in {"0", "false", "no", "off"}:
+            return False
+        return self.local_fallback
 
     def is_ready(self) -> bool:
         return self.enabled and bool(self.resolved_api_key())
@@ -110,6 +119,15 @@ class DirectoryConfig:
     debounce_ms: int = 250
     poll_interval_seconds: float = 1.0
     prefer_watchdog: bool = True
+    ingest_git_commits: bool = False
+
+    def resolved_ingest_git_commits(self) -> bool:
+        env_flag = os.environ.get("DSH_MEMGRAPH_GIT_ACTIVITY", "").strip().lower()
+        if env_flag in {"1", "true", "yes", "on"}:
+            return True
+        if env_flag in {"0", "false", "no", "off"}:
+            return False
+        return self.ingest_git_commits
 
 
 @dataclass
@@ -133,7 +151,7 @@ class ArbitrationConfig:
     escalation_min_score: float = 0.014
     rule_confidence_threshold: float = 0.72
     half_life_days: float = 30.0
-    use_llm_for_ambiguous: bool = True
+    use_llm_for_ambiguous: bool = False
 
 
 @dataclass

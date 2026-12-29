@@ -20,7 +20,9 @@ CJK_FILLER_BIGRAMS = {
     "一下", "什么", "怎么", "哪些", "这个", "那个", "当前", "现在", "目前", "之前",
     "可以", "需要", "应该", "没有", "不是", "还是", "或者", "因为", "所以", "如果",
     "已经", "就是", "我们", "你们", "他们", "进行", "通过", "使用", "一个", "这里",
-    "那里", "关于", "请问", "帮我", "帮忙", "查看", "看看", "一下", "做过", "做了",
+    "那里", "关于", "请问", "帮我", "帮忙", "查看", "看看", "做过", "做了", "月份",
+    "聊过", "提到", "说过", "当时", "那条", "消息", "里面", "东西", "方面", "时候",
+    "记得", "哪个", "那次", "上周", "本周", "昨天", "今天", "前天", "上月", "本月",
 }
 EN_FILLER_TOKENS = {
     "the", "and", "for", "with", "that", "this", "from", "have", "what", "which",
@@ -135,12 +137,33 @@ class SQLiteSearchIndexAdapter(SearchIndexPort):
         if not q_tokens and not days:
             return []
 
+        fts_hits: list[SearchHit] = []
         if self._b.fts5_enabled and q_tokens:
             try:
-                return self._search_fts5(q_tokens, top_k=top_k, project_id=project_id, days=days)
+                fts_hits = self._search_fts5(q_tokens, top_k=top_k, project_id=project_id, days=days)
             except sqlite3.OperationalError:
-                pass
-        return self._search_fallback(q_tokens, top_k=top_k, project_id=project_id, days=days)
+                fts_hits = []
+
+        if len(fts_hits) >= min(top_k, 4):
+            return fts_hits
+
+        # Supplement sparse FTS5 recall with fuzzy substring & token-overlap scan (partial project names / CJK phrases)
+        fallback_hits = self._search_fallback(
+            q_tokens,
+            top_k=top_k,
+            project_id=project_id,
+            days=days,
+            raw_query=query,
+        )
+        if not fts_hits:
+            return fallback_hits
+        seen = {h.node_id for h in fts_hits}
+        merged = list(fts_hits)
+        for h in fallback_hits:
+            if h.node_id not in seen:
+                seen.add(h.node_id)
+                merged.append(h)
+        return merged[:top_k]
 
     def _search_fts5(
         self,
@@ -187,6 +210,7 @@ class SQLiteSearchIndexAdapter(SearchIndexPort):
         top_k: int,
         project_id: str | None,
         days: list[str] | None,
+        raw_query: str = "",
     ) -> list[SearchHit]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -199,16 +223,38 @@ class SQLiteSearchIndexAdapter(SearchIndexPort):
             params.extend(days)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._b.lock:
-            rows = self._b.conn.execute(f"SELECT node_id, tokens_text FROM search_docs {where}", params).fetchall()
+            rows = self._b.conn.execute(
+                f"SELECT node_id, title, body, tokens_text FROM search_docs {where}",
+                params,
+            ).fetchall()
 
         q_set = set(q_tokens)
+        # Extract fuzzy substring needles (identifiers >= 3 chars or CJK tokens >= 2 chars)
+        needles = [t for t in q_tokens if len(t) >= 2][:12]
+        raw_clean = raw_query.strip().lower()
         scored: list[SearchHit] = []
         for r in rows:
             doc_tokens = set(r["tokens_text"].split())
-            overlap = len(q_set & doc_tokens) if q_set else 1
-            if overlap > 0:
-                score = overlap / max(len(q_set), 1)
+            title_low = str(r["title"] or "").lower()
+            body_low = str(r["body"] or "").lower()
+            combined_low = f"{title_low} {body_low}"
+
+            overlap = len(q_set & doc_tokens) if q_set else 0
+            sub_hits = 0.0
+            for needle in needles:
+                if needle in title_low:
+                    sub_hits += 1.5
+                elif needle in body_low:
+                    sub_hits += 0.8
+            if raw_clean and len(raw_clean) >= 2 and raw_clean in title_low:
+                sub_hits += 2.0
+
+            if overlap > 0 or sub_hits > 0:
+                denom = max(len(q_set), 1)
+                score = (overlap + 0.6 * sub_hits) / denom
                 scored.append(SearchHit(node_id=r["node_id"], score=score, channel="fts5"))
+            elif days and not q_set:
+                scored.append(SearchHit(node_id=r["node_id"], score=0.25, channel="fts5"))
         scored.sort(key=lambda h: (-h.score, h.node_id))
         return scored[:top_k]
 
@@ -252,7 +298,7 @@ class SQLiteSearchIndexAdapter(SearchIndexPort):
             denom = q_norm * float(r["norm"])
             if denom > 0:
                 sim = dot / denom
-                if sim > 0.05:
+                if sim >= 0.18:
                     hits.append(SearchHit(node_id=r["node_id"], score=sim, channel="vector"))
         hits.sort(key=lambda h: (-h.score, h.node_id))
         return hits[:top_k]

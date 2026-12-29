@@ -19,6 +19,13 @@ from dsh_memgraph.domain.ports import GraphStorePort, SearchHit
 class RRFFusionEngine:
     """Combines ranked candidate lists from heterogeneous retrieval arms via RRF."""
 
+    SOURCE_ORIGIN_PRIORS: dict[str, float] = {
+        "user_fact": 1.20,
+        "workspace_activity": 1.12,
+        "tool_log": 0.85,
+        "agent_output": 0.55,
+    }
+
     def __init__(self, config: ArbitrationConfig, graph_store: GraphStorePort) -> None:
         self.config = config
         self.graph_store = graph_store
@@ -75,8 +82,22 @@ class RRFFusionEngine:
                 if node.node_type == NodeType.PROJECT and node.node_id != allowed_project_id:
                     continue
 
+            source_origin = str(node.properties.get("source_origin")) if node.properties.get("source_origin") else None
+            event_kind = str(node.properties.get("event_kind")) if node.properties.get("event_kind") else None
+            confidence = float(node.properties["confidence"]) if "confidence" in node.properties else None
+
+            # Drop severely decayed / low-confidence agent chatter when not querying a specific day window
+            if (
+                node.node_type == NodeType.EVENT
+                and source_origin == "agent_output"
+                and confidence is not None
+                and confidence < 0.50
+                and not day_set
+            ):
+                continue
+
             importance = node.importance_score
-            decay = self._time_decay(node.day, today)
+            decay = self._time_decay(node.day, today, source_origin=source_origin, event_kind=event_kind)
             day_boost = 1.35 if (node.day and node.day in day_set) else 1.0
             type_prior = {
                 NodeType.EVENT: 1.12,
@@ -86,8 +107,13 @@ class RRFFusionEngine:
                 NodeType.DIRECTORY: 0.85,
                 NodeType.ENTITY: 0.78,
             }.get(node.node_type, 0.85)
+            source_prior = (
+                self.SOURCE_ORIGIN_PRIORS.get(source_origin, 1.0)
+                if node.node_type == NodeType.EVENT and source_origin
+                else 1.0
+            )
 
-            final_score = base_rrf * type_prior * (0.75 + 0.25 * importance) * decay * day_boost
+            final_score = base_rrf * type_prior * source_prior * (0.75 + 0.25 * importance) * decay * day_boost
 
             related_nodes = []
             for nb_id, edge in adj.get(nid, [])[:10]:
@@ -115,11 +141,15 @@ class RRFFusionEngine:
                     score=final_score,
                     scope_used=scope_used,
                     day=node.day,
-                    event_kind=str(node.properties.get("event_kind")) if node.properties.get("event_kind") else None,
+                    occurred_at=str(node.properties.get("occurred_at")) if node.properties.get("occurred_at") else None,
+                    event_kind=event_kind,
+                    source_origin=source_origin,
                     source_turns=int(node.properties["source_turns"]) if "source_turns" in node.properties else None,
-                    confidence=float(node.properties["confidence"]) if "confidence" in node.properties else None,
+                    confidence=confidence,
                     arm_ranks=dict(arm_ranks[nid]),
                     decisions=[str(d) for d in node.properties.get("decisions", []) if str(d).strip()],
+                    pitfalls=[str(p) for p in node.properties.get("pitfalls", []) if str(p).strip()],
+                    process_steps=[str(s) for s in node.properties.get("process_steps", []) if str(s).strip()],
                     related_paths=node.related_paths_list,
                     related_nodes=related_nodes,
                     provenance=node.provenance_list,
@@ -162,12 +192,26 @@ class RRFFusionEngine:
             return self.config.arm_weight_vector
         return self.config.arm_weight_fts
 
-    def _time_decay(self, day_str: str | None, today: date) -> float:
+    def _time_decay(
+        self,
+        day_str: str | None,
+        today: date,
+        source_origin: str | None = None,
+        event_kind: str | None = None,
+    ) -> float:
+        if event_kind in {"preference", "constraint"}:
+            return 1.0
         if not day_str:
-            return 0.94
+            return 0.80 if source_origin == "agent_output" else 0.94
         try:
             d = date.fromisoformat(day_str)
             age_days = max(0, (today - d).days)
-            return 0.6 + 0.4 * math.pow(0.5, age_days / max(self.config.half_life_days, 1.0))
+            if source_origin == "agent_output":
+                half_life = max(self.config.half_life_days * 0.25, 3.0)
+                return 0.20 + 0.80 * math.pow(0.5, age_days / half_life)
+            if source_origin == "tool_log":
+                half_life = max(self.config.half_life_days * 0.50, 7.0)
+                return 0.40 + 0.60 * math.pow(0.5, age_days / half_life)
+            return 0.60 + 0.40 * math.pow(0.5, age_days / max(self.config.half_life_days, 1.0))
         except ValueError:
-            return 0.94
+            return 0.80 if source_origin == "agent_output" else 0.94

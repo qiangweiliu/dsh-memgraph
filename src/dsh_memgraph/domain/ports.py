@@ -117,6 +117,14 @@ class SummaryStorePort(ABC):
     def list_events(self, day: str | None = None) -> list[MemoryEvent]:
         ...
 
+    def record_recall_audit(self, entry: dict[str, Any]) -> None:
+        """Optional physically-isolated recall audit log (never enters memory_events/graph)."""
+        return None
+
+    def list_recall_audit(self, limit: int = 30) -> list[dict[str, Any]]:
+        """List recent recall audit records from isolated telemetry storage."""
+        return []
+
 
 class DirectoryStorePort(ABC):
     """Persistence port for live spatial directory topology."""
@@ -437,3 +445,17 @@ class NullExecutionObserver(ExecutionObserverPort):
         result_summary: dict[str, Any] | None = None,
     ) -> None:
         return None
+
+
+class WorkspaceActivityPort(ABC):
+    """Read-only port for capturing objective project milestones (e.g. Git commits) across watch_roots."""
+
+    @abstractmethod
+    def collect_recent_events(
+        self,
+        project_roots: list[str],
+        *,
+        days_back: int = 30,
+        max_commits_per_project: int = 20,
+    ) -> list[MemoryEvent]:
+        ...

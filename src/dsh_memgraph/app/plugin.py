@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -15,12 +17,14 @@ from dsh_memgraph.app.telemetry import (
     QUERY_STAGE_DEFS,
     SYNC_STAGE_DEFS,
 )
-from dsh_memgraph.domain.events import ConsolidationReport, PipelineKind, StageState
+from dsh_memgraph.domain.events import ConsolidationReport, PipelineKind, StageState, SummarizationDelta
 from dsh_memgraph.domain.exceptions import IsolationError, OperationCancelledError
 from dsh_memgraph.domain.models import (
     CommunitySummary,
+    DayStatus,
     DaySummary,
     EdgeType,
+    MemoryEvent,
     ProvenancePointer,
     QueryContext,
     QueryResult,
@@ -348,12 +352,16 @@ class DshMemGraphPlugin:
                 token.raise_if_cancelled("s_sum_sync", policy="watermark_preserved")
                 hub.update_stage(run_id, "s_sum_sync", StageState.RUNNING, summary="检查水位线并按天提炼重要事件")
                 sum_delta = self.container.summarization.sync(force=force, cancel_token=token)
+                git_ingested = self._sync_workspace_git_activity(cancel_token=token)
                 sum_report = sum_delta.to_report()
+                if git_ingested:
+                    sum_report["git_milestone_events"] = git_ingested
                 hub.update_stage(
                     run_id,
                     "s_sum_sync",
                     StageState.DONE,
-                    summary=f"变更源={sum_report['sources_changed']} | 事件={sum_report['events_generated']}",
+                    summary=f"变更源={sum_report['sources_changed']} | 事件={sum_report['events_generated']}"
+                    + (f" (+{git_ingested} 工作区提交)" if git_ingested else ""),
                     metrics=sum_report,
                 )
 
@@ -422,6 +430,75 @@ class DshMemGraphPlugin:
                     step_delay_ms=step_delay_ms,
                 ).to_dict()
             return report
+
+    def _sync_workspace_git_activity(self, *, cancel_token: CancellationToken | None = None) -> int:
+        """Optionally ingest read-only Git commit milestones from detected projects into daily timelines."""
+        if not self.config.directory.resolved_ingest_git_commits():
+            return 0
+        port = self.container.workspace_activity
+        if port is None:
+            return 0
+        project_roots = [
+            d.path for d in self.container.directory_store.list_directories(only_existing=True) if d.is_project
+        ]
+        if not project_roots:
+            return 0
+        git_events = port.collect_recent_events(project_roots)
+        if not git_events:
+            return 0
+
+        by_day: dict[str, list[MemoryEvent]] = {}
+        for ev in git_events:
+            by_day.setdefault(ev.day, []).append(ev)
+
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        updated_days: list[DaySummary] = []
+        upserted_count = 0
+
+        for day_str, day_git_events in sorted(by_day.items()):
+            existing = self.container.summary_store.get_day_summary(day_str)
+            merged_events = list(existing.events) if existing else []
+            by_id = {e.event_id: idx for idx, e in enumerate(merged_events)}
+            day_changed = False
+
+            for gev in day_git_events:
+                if gev.event_id in by_id:
+                    old = merged_events[by_id[gev.event_id]]
+                    if old.summary != gev.summary or old.source_turns != gev.source_turns:
+                        merged_events[by_id[gev.event_id]] = gev
+                        day_changed = True
+                        upserted_count += 1
+                else:
+                    merged_events.append(gev)
+                    by_id[gev.event_id] = len(merged_events) - 1
+                    day_changed = True
+                    upserted_count += 1
+
+            if day_changed:
+                merged_events.sort(key=lambda e: (-e.importance, e.event_id))
+                top_titles = [e.title for e in merged_events[:4]]
+                overview = f"{day_str} 共梳理 {len(merged_events)} 件实质事件：{'；'.join(top_titles)}"
+                summary_obj = DaySummary(
+                    day=day_str,
+                    overview=overview,
+                    events=merged_events,
+                    source_files=list(existing.source_files) if existing else [],
+                    record_count=existing.record_count if existing else len(day_git_events),
+                    status=existing.status if existing else (DayStatus.ACTIVE if day_str == today_str else DayStatus.FINALIZED),
+                )
+                self.container.summary_store.save_day_summary(summary_obj)
+                updated_days.append(summary_obj)
+
+        if updated_days:
+            self.container.delta_builder.apply_summarization_delta(
+                SummarizationDelta(
+                    updated_days=updated_days,
+                    sources_scanned=len(project_roots),
+                    sources_changed=len(updated_days),
+                    cancel_token=cancel_token,
+                )
+            )
+        return upserted_count
 
     def start_watching(self) -> str:
         return self.container.directory.start_watching()
@@ -555,6 +632,22 @@ class DshMemGraphPlugin:
                     "hits": len(result.hits),
                 },
             )
+            # Physically isolated recall audit (never written to memory_events or graph_nodes)
+            try:
+                self.container.summary_store.record_recall_audit(
+                    {
+                        "session_id": session_id,
+                        "query": query,
+                        "strategy": result.decision.strategy.value,
+                        "detected_days": list(result.decision.detected_days),
+                        "hit_count": len(result.hits),
+                        "top_event_ids": [
+                            h.node_id for h in result.hits if h.node_type == "event"
+                        ][:6],
+                    }
+                )
+            except Exception:
+                pass
             return result
         except OperationCancelledError as exc:
             hub.mark_cancelled(
@@ -596,6 +689,133 @@ class DshMemGraphPlugin:
 
     def get_day(self, day: str) -> DaySummary | None:
         return self.container.summary_store.get_day_summary(day)
+
+    def list_recall_audit(self, limit: int = 30) -> list[dict[str, Any]]:
+        """List recent recall telemetry from the physically isolated recall_audit table."""
+        return self.container.summary_store.list_recall_audit(limit=limit)
+
+    def export_portable_bundle(self, output_path: str | Path | None = None) -> dict[str, Any]:
+        """Export a machine-portable JSON memory snapshot for cross-PC / cross-sandbox sync."""
+        substantive_days = [d for d in self.container.summary_store.list_day_summaries() if d.events]
+        exported_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        days_payload: list[dict[str, Any]] = []
+        total_events = 0
+        for ds in substantive_days:
+            evs = [ev.to_dict() for ev in ds.events]
+            total_events += len(evs)
+            days_payload.append(
+                {
+                    "day": ds.day,
+                    "overview": ds.overview,
+                    "status": ds.status.value,
+                    "events": evs,
+                }
+            )
+        bundle = {
+            "version": "dsh-memgraph-bundle-v1",
+            "exported_at": exported_at,
+            "total_days": len(days_payload),
+            "total_events": total_events,
+            "preferences": self.list_preferences(limit=50),
+            "days": days_payload,
+        }
+        if output_path is not None:
+            target = Path(output_path).expanduser().resolve()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
+            return {
+                "ok": True,
+                "output_path": str(target),
+                "total_days": len(days_payload),
+                "total_events": total_events,
+                "exported_at": exported_at,
+            }
+        return bundle
+
+    def import_portable_bundle(self, source: str | Path | dict[str, Any]) -> dict[str, Any]:
+        """Idempotently merge a portable memory bundle from another PC/sandbox into this local graph."""
+        if isinstance(source, (str, Path)):
+            path = Path(source).expanduser().resolve()
+            if not path.exists() or not path.is_file():
+                raise ValueError(f"Bundle file not found: {path}")
+            bundle = json.loads(path.read_text(encoding="utf-8"))
+        elif isinstance(source, dict):
+            bundle = source
+        else:
+            raise ValueError("Unsupported bundle source type")
+
+        if str(bundle.get("version") or "") != "dsh-memgraph-bundle-v1":
+            raise ValueError(f"Unsupported bundle version: {bundle.get('version')}")
+
+        imported_events = 0
+        skipped_duplicates = 0
+        updated_days: list[DaySummary] = []
+
+        with self.container.write_lock:
+            for day_entry in bundle.get("days", []):
+                if not isinstance(day_entry, dict):
+                    continue
+                day_str = str(day_entry.get("day") or "").strip()
+                raw_events = day_entry.get("events") or []
+                if not day_str or not isinstance(raw_events, list):
+                    continue
+
+                existing = self.container.summary_store.get_day_summary(day_str)
+                merged_events = list(existing.events) if existing else []
+                existing_ids = {e.event_id for e in merged_events}
+                existing_title_keys = {(e.day, e.title.strip().lower()) for e in merged_events}
+                day_changed = False
+
+                for ev_dict in raw_events:
+                    if not isinstance(ev_dict, dict):
+                        continue
+                    ev = MemoryEvent.from_dict(ev_dict)
+                    title_key = (ev.day, ev.title.strip().lower())
+                    if ev.event_id in existing_ids or title_key in existing_title_keys:
+                        skipped_duplicates += 1
+                        continue
+                    merged_events.append(ev)
+                    existing_ids.add(ev.event_id)
+                    existing_title_keys.add(title_key)
+                    imported_events += 1
+                    day_changed = True
+
+                if day_changed:
+                    merged_events.sort(key=lambda e: (-e.importance, e.event_id))
+                    top_titles = [e.title for e in merged_events[:4]]
+                    overview = (
+                        existing.overview
+                        if existing and existing.events
+                        else str(day_entry.get("overview") or f"{day_str} 导入 {len(merged_events)} 件历史事件：{'；'.join(top_titles)}")
+                    )
+                    if existing and existing.events:
+                        overview = f"{day_str} 共梳理 {len(merged_events)} 件事件（含跨机导入）：{'；'.join(top_titles)}"
+                    summary_obj = DaySummary(
+                        day=day_str,
+                        overview=overview,
+                        events=merged_events,
+                        source_files=list(existing.source_files) if existing else ["portable-bundle"],
+                        record_count=(existing.record_count if existing else 0) + len(raw_events),
+                        status=existing.status if existing else DayStatus.FINALIZED,
+                    )
+                    self.container.summary_store.save_day_summary(summary_obj)
+                    updated_days.append(summary_obj)
+
+            if updated_days:
+                self.container.delta_builder.apply_summarization_delta(
+                    SummarizationDelta(
+                        updated_days=updated_days,
+                        sources_scanned=len(updated_days),
+                        sources_changed=len(updated_days),
+                    )
+                )
+
+        return {
+            "ok": True,
+            "days_updated": [d.day for d in updated_days],
+            "events_imported": imported_events,
+            "duplicates_skipped": skipped_duplicates,
+        }
 
     def list_communities(self) -> list[CommunitySummary]:
         return self.container.graph_store.list_communities()

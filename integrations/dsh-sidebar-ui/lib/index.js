@@ -216,6 +216,257 @@ const KIND_LABELS = {
   constraint: '负向约束/避坑',
 };
 
+const SOURCE_ORIGIN_LABELS = {
+  user_fact: '用户真实记录',
+  workspace_activity: '工作区提交',
+  tool_log: '工具实测记录',
+  agent_output: '过往助手输出',
+};
+
+const ANTI_CONFIRMATION_BIAS_GUARDRAIL =
+  '[反确认偏误约束] 以下“过往助手输出”仅代表历史对话中的临时推断，可能已过时或有误；请以用户真实记录和当前事实为准独立判断，切勿盲目沿用助手旧结论。';
+
+const ANTI_REDUNDANT_TOOL_NOTE =
+  '[执行效率提示] 本轮已由 dsh-memgraph 插件自动完成图谱检索，请直接基于本段内容作答，无需重复调用 memory_days 或 memory_query（仅需核实某条记录的原始逐字稿时再调用 memory_detail）。';
+
+const META_PLUGIN_EVAL_RE =
+  /(?:记忆图谱插件|全局记忆插件|记忆图谱|记忆插件|dsh-memgraph).*(?:负面|正面|优缺点|影响|作用|怎么样|评价|好用吗|有用吗)/i;
+
+const MACRO_RETROSPECTIVE_RE =
+  /(?:(?:在这台|本机|当前|这个)\s*(?:pc|电脑|机器)?\s*(?:上)?\s*(?:做过|完成了|干了|做啥|有哪些)|(?:全部|所有|总体|宏观|回顾|盘点|汇总).*(?:项目|任务|工作|历史|记录)|what\s+(?:projects|tasks|work)\s+have\s+(?:we|i)\s+done)/i;
+
+const MEMORY_INTENT_CUE_RE =
+  /(?:之前|上次|记得|历史|聊过|提到|说过|项目|那天|昨天|今天|前天|上周|本周|这周|上个月|上月|本月|这个月|月份|周[一二三四五六日天]|星期[一二三四五六日天]|以前|曾经|原来|改之前|旧方案|记录|记忆|earlier|remember|last\s+time|previously|history|we\s+discussed)/i;
+
+function normalizeSourceOrigin(value) {
+  const v = String(value || '').trim().toLowerCase();
+  if (v === 'agent_output' || v === 'tool_log' || v === 'user_fact' || v === 'workspace_activity') return v;
+  return 'user_fact';
+}
+
+function formatTimestampTag(occurredAt, day) {
+  const raw = String(occurredAt || '').trim();
+  const m = raw.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/);
+  if (m) return `${m[1]} ${m[2]}`;
+  return String(day || '').trim();
+}
+
+function formatCoverageHint(coverage) {
+  if (!coverage || typeof coverage !== 'object') return '';
+  const total = Number(coverage.total_events || 0);
+  const earliest = coverage.earliest_day;
+  const latest = coverage.latest_day;
+  if (total > 0 && earliest && latest) {
+    return `当前本机图谱共索引 ${total} 条事件级记录（覆盖 ${earliest} ~ ${latest}），支持按日期/月份/星期及按关键词/主题/项目名跨时间模糊检索。`;
+  }
+  return '当前本机图谱暂无已索引的实质历史事件（仅测试/元查询会被写门控自动过滤）。';
+}
+
+function formatTimeWindowLabel(detectedDays) {
+  if (!Array.isArray(detectedDays) || detectedDays.length === 0) return '';
+  if (detectedDays.length <= 4) return detectedDays.join(', ');
+  const sorted = [...detectedDays].sort();
+  return `${sorted[0]} ~ ${sorted[sorted.length - 1]}（共 ${sorted.length} 天）`;
+}
+
+export function evaluateFastPathTier(userQuery, queryRes, { coverage = null, dayEvents = null } = {}) {
+  const q = String(userQuery || '').trim();
+  const decision = queryRes?.decision || {};
+  const detectedDays = Array.isArray(decision.detected_days) ? decision.detected_days : [];
+  const hits = (Array.isArray(queryRes?.hits) ? queryRes.hits : []).filter(
+    (h) => h && h.node_type !== 'community',
+  );
+  const eventHits = hits.filter((h) => h.node_type === 'event');
+  const topScore = eventHits[0]?.score ?? hits[0]?.score ?? 0;
+
+  // Tier 0: Meta-evaluation questions about the memory plugin itself -> skip bloated memory injection
+  // (in tool-enabled modes the agent can directly call memory_recall_audit / memory_graph_stats cleanly)
+  if (META_PLUGIN_EVAL_RE.test(q)) {
+    return { tier: 'skip', reason: 'meta_plugin_evaluation', topScore, detectedDays, hits, eventHits };
+  }
+
+  // Tier 1b: Macro cross-day/project retrospective with compact graph (<= 30 events) -> zero-token deterministic overview
+  if (MACRO_RETROSPECTIVE_RE.test(q)) {
+    const totalEvents = Number(coverage?.total_events || (Array.isArray(dayEvents) ? dayEvents.length : 0));
+    if (Array.isArray(dayEvents) && dayEvents.length > 0 && totalEvents <= 30) {
+      return { tier: 'fast_overview', reason: 'compact_macro_overview', topScore, detectedDays, hits, eventHits };
+    }
+    return { tier: 'llm_judge', reason: 'macro_retrospective', topScore, detectedDays, hits, eventHits };
+  }
+
+  // Tier 1: Explicit temporal window (day / weekday / month) -> instant grounded fast-path (0 auxiliary LLM calls)
+  if (detectedDays.length > 0) {
+    return { tier: 'fast_inject', reason: 'explicit_time_window', topScore, detectedDays, hits, eventHits };
+  }
+
+  // Tier 1: Strong keyword/topic/project event hit -> instant grounded fast-path (0 auxiliary LLM calls)
+  if (eventHits.length >= 1 && topScore >= 0.036) {
+    return { tier: 'fast_inject', reason: 'high_confidence_topic_hit', topScore, detectedDays, hits, eventHits };
+  }
+
+  // Tier 0: Pure general-knowledge / coding / reasoning turn with no memory intent & low recall -> instant skip
+  if (!MEMORY_INTENT_CUE_RE.test(q) && topScore < 0.028) {
+    return { tier: 'skip', reason: 'no_memory_intent', topScore, detectedDays, hits, eventHits };
+  }
+
+  // Tier 2: Ambiguous memory-cued query -> invoke auxiliary judge for disambiguation / drill-down
+  return { tier: 'llm_judge', reason: 'ambiguous_memory_query', topScore, detectedDays, hits, eventHits };
+}
+
+export function formatFastOverviewMemoryBlock({ dayEvents = [], projects = [], preferences = [], coverage = null } = {}) {
+  const items = Array.isArray(dayEvents) ? dayEvents : [];
+  const covHint = formatCoverageHint(coverage);
+  if (items.length === 0 && (!Array.isArray(projects) || projects.length === 0)) return '';
+
+  const factEvents = items.filter((e) => normalizeSourceOrigin(e.source_origin) !== 'agent_output').slice(0, 24);
+  const agentEvents = items.filter((e) => normalizeSourceOrigin(e.source_origin) === 'agent_output').slice(0, 2);
+
+  const renderEv = (ev, idx) => {
+    const origin = normalizeSourceOrigin(ev.source_origin);
+    const kind = KIND_LABELS[ev.event_kind] || ev.event_kind || '记录';
+    const tsTag = formatTimestampTag(ev.occurred_at, ev.day);
+    const meta = [tsTag, kind, SOURCE_ORIGIN_LABELS[origin]].filter(Boolean).join(' | ');
+    const summary = String(ev.summary || ev.title || '').replace(/\s+/g, ' ').slice(0, 170);
+    const idTag = ev.event_id ? ` [id=${ev.event_id}]` : '';
+    const extra = [];
+    if (Array.isArray(ev.pitfalls) && ev.pitfalls.length > 0) {
+      extra.push(`   - 踩坑: ${ev.pitfalls.slice(0, 1).map((x) => String(x).slice(0, 95)).join('；')}`);
+    }
+    if (Array.isArray(ev.process_steps) && ev.process_steps.length > 0) {
+      extra.push(`   - 过程: ${ev.process_steps.slice(0, 2).map((x) => String(x).slice(0, 90)).join('；')}`);
+    }
+    const line = `${idx + 1}. [${meta}] ${ev.title}: ${summary}${idTag}`;
+    return extra.length ? `${line}\n${extra.join('\n')}` : line;
+  };
+
+  const lines = [
+    '<dsh-memgraph-memory status="grounded_overview" mode="fast_path">',
+    '[参考边界] 以下为本机知识图谱完整事件时间线（已按来源物理分离；涵盖会话记录与工作区 Git 提交里程碑）。',
+    ANTI_REDUNDANT_TOOL_NOTE,
+  ];
+  const prefLines = (Array.isArray(preferences) ? preferences : [])
+    .slice(0, 4)
+    .map((p) => String(p?.summary || p?.title || p || '').trim())
+    .filter(Boolean);
+  if (prefLines.length > 0) {
+    lines.push('\n### 长期偏好');
+    prefLines.forEach((p) => lines.push(`- ${p}`));
+  }
+  if (factEvents.length > 0) {
+    lines.push('\n### 用户真实记录（User Facts & Workspace Milestones）');
+    factEvents.forEach((ev, idx) => lines.push(renderEv(ev, idx)));
+  }
+  if (agentEvents.length > 0) {
+    lines.push('\n### 过往助手输出（仅供参考 · 请独立重新判断）');
+    lines.push(ANTI_CONFIRMATION_BIAS_GUARDRAIL);
+    agentEvents.forEach((ev, idx) => lines.push(renderEv(ev, idx)));
+  }
+  if (Array.isArray(projects) && projects.length > 0) {
+    lines.push('\n### 已识别本地项目');
+    projects.slice(0, 8).forEach((p) => {
+      lines.push(`- ${p.name} (${p.path}): ${String(p.summary || '').slice(0, 100)}`);
+    });
+  }
+  if (covHint) {
+    lines.push(`\n[图谱覆盖] ${covHint}`);
+  }
+  lines.push('</dsh-memgraph-memory>');
+  return lines.join('\n');
+}
+
+export function formatFastPathMemoryBlock(queryRes, { preferences = [], coverage = null } = {}) {
+  const decision = queryRes?.decision || {};
+  const detectedDays = Array.isArray(decision.detected_days) ? decision.detected_days : [];
+  const hits = (Array.isArray(queryRes?.hits) ? queryRes.hits : []).filter(
+    (h) => h && h.node_type !== 'community',
+  );
+  const covHint = formatCoverageHint(coverage);
+  const winLabel = formatTimeWindowLabel(detectedDays);
+
+  if (detectedDays.length > 0 && hits.length === 0) {
+    const filteredDays = Array.isArray(coverage?.empty_days_filtered) ? coverage.empty_days_filtered : [];
+    const overlapFiltered = detectedDays.filter((d) => filteredDays.includes(d));
+    const filteredNote = overlapFiltered.length > 0
+      ? `（注：${overlapFiltered.join(', ')} 仅包含连通性测试或元查询，已被写门控自动过滤，未记为实质任务）`
+      : '';
+    return [
+      '<dsh-memgraph-memory status="empty_for_time_window" mode="fast_path">',
+      `[记忆检索结果] 在本地记忆图谱中按时间窗口 [${winLabel}] 检索，命中 0 条实质事件。${filteredNote}`,
+      covHint ? `[图谱覆盖与能力] ${covHint}` : '',
+      '[使用说明] 请如实告知该时间窗口内未查到实质任务记录，不要拿其他日期凑数；本轮已完成图谱检索，无需重复调用 memory_days 或 memory_query。',
+      '</dsh-memgraph-memory>',
+    ].filter(Boolean).join('\n');
+  }
+
+  if (hits.length === 0) return '';
+
+  const factHits = hits.filter((h) => normalizeSourceOrigin(h.source_origin) !== 'agent_output').slice(0, 6);
+  const agentBudget = Math.min(2, Math.max(0, 6 - factHits.length));
+  const agentHits = hits.filter((h) => normalizeSourceOrigin(h.source_origin) === 'agent_output').slice(0, agentBudget);
+
+  const renderHit = (h, idx) => {
+    const origin = normalizeSourceOrigin(h.source_origin);
+    const kind = KIND_LABELS[h.event_kind] || h.node_type || '记录';
+    const tsTag = formatTimestampTag(h.occurred_at, h.day);
+    const meta = [tsTag, kind, SOURCE_ORIGIN_LABELS[origin], h.source_turns ? `${h.source_turns}轮` : '']
+      .filter(Boolean)
+      .join(' | ');
+    const summary = String(h.summary || h.title || '').replace(/\s+/g, ' ').slice(0, 260);
+    const idTag = h.node_id ? ` [id=${h.node_id}]` : '';
+    const prov = Array.isArray(h.provenance) && h.provenance[0]
+      ? ` (溯源: ${h.provenance[0].source_path}${h.provenance[0].start_line ? `:L${h.provenance[0].start_line}` : ''})`
+      : '';
+    const extraParts = [];
+    if (Array.isArray(h.pitfalls) && h.pitfalls.length > 0) {
+      extraParts.push(`   - 踩坑/异常: ${h.pitfalls.slice(0, 2).map((x) => String(x).slice(0, 110)).join('；')}`);
+    }
+    if (Array.isArray(h.process_steps) && h.process_steps.length > 0) {
+      extraParts.push(`   - 过程/参数: ${h.process_steps.slice(0, 2).map((x) => String(x).slice(0, 110)).join('；')}`);
+    }
+    const baseLine = `${idx + 1}. [${meta}] ${h.title}: ${summary}${idTag}${prov}`;
+    return extraParts.length ? `${baseLine}\n${extraParts.join('\n')}` : baseLine;
+  };
+
+  const relatedPaths = [
+    ...new Set(
+      hits.flatMap((h) => (Array.isArray(h.related_paths) ? h.related_paths : [])).map((p) => String(p || '').trim()).filter(Boolean),
+    ),
+  ].slice(0, 6);
+
+  const prefLines = (Array.isArray(preferences) ? preferences : [])
+    .slice(0, 4)
+    .map((p) => String(p?.summary || p?.title || p || '').trim())
+    .filter(Boolean);
+
+  const status = detectedDays.length > 0 ? 'grounded_time_window' : 'grounded_topic';
+  const lines = [
+    `<dsh-memgraph-memory status="${status}" mode="fast_path"${winLabel ? ` window="${winLabel}"` : ''}>`,
+    '[参考边界] 以下为本机知识图谱直出命中的事件级历史摘录（已按来源物理分离）。',
+    ANTI_REDUNDANT_TOOL_NOTE,
+  ];
+  if (prefLines.length > 0) {
+    lines.push('\n### 长期偏好');
+    prefLines.forEach((p) => lines.push(`- ${p}`));
+  }
+  if (factHits.length > 0) {
+    lines.push('\n### 用户真实记录（User Facts & Tool Evidence）');
+    factHits.forEach((h, idx) => lines.push(renderHit(h, idx)));
+  }
+  if (agentHits.length > 0) {
+    lines.push('\n### 过往助手输出（仅供参考 · 请独立重新判断）');
+    lines.push(ANTI_CONFIRMATION_BIAS_GUARDRAIL);
+    agentHits.forEach((h, idx) => lines.push(renderHit(h, idx)));
+  }
+  if (relatedPaths.length > 0) {
+    lines.push(`\n### 相关本地路径\n${relatedPaths.map((p) => `- ${p}`).join('\n')}`);
+  }
+  if (covHint) {
+    lines.push(`\n[图谱覆盖] ${covHint}`);
+  }
+  lines.push('</dsh-memgraph-memory>');
+  return lines.join('\n');
+}
+
 function parseJsonObjectLoose(rawText) {
   const text = String(rawText || '').trim();
   if (!text) return null;
@@ -241,7 +492,7 @@ function parseJsonObjectLoose(rawText) {
   return null;
 }
 
-function formatJudgedMemoryBlock(judged) {
+export function formatJudgedMemoryBlock(judged) {
   if (!judged || judged.inject !== true) return '';
   const status = String(judged.status || 'grounded');
   const prefs = Array.isArray(judged.preferences) ? judged.preferences.filter((x) => String(x || '').trim()) : [];
@@ -263,23 +514,45 @@ function formatJudgedMemoryBlock(judged) {
 
   if (prefs.length === 0 && items.length === 0 && !note) return '';
 
+  const factItems = [];
+  const agentItems = [];
+  for (const m of items) {
+    const origin = normalizeSourceOrigin(m.source_origin);
+    if (origin === 'agent_output') agentItems.push({ ...m, source_origin: origin });
+    else factItems.push({ ...m, source_origin: origin });
+  }
+  const cappedFacts = factItems.slice(0, 6);
+  // Protect context window budget: cap agent_output to at most 2, and drop if user_fact already fills budget
+  const agentBudget = Math.min(2, Math.max(0, 6 - cappedFacts.length));
+  const cappedAgent = agentItems.slice(0, agentBudget);
+
+  const renderItem = (m, idx) => {
+    const originLabel = SOURCE_ORIGIN_LABELS[m.source_origin] || '';
+    const tsTag = formatTimestampTag(m.occurred_at, m.day);
+    const meta = [tsTag, m.kind, originLabel, m.attribution].filter(Boolean).join(' | ');
+    const prefix = meta ? `[${meta}] ` : '';
+    const idTag = m.event_id ? ` [id=${m.event_id}]` : '';
+    const src = m.source ? ` (溯源: ${m.source})` : '';
+    return `${idx + 1}. ${prefix}${String(m.summary).trim()}${idTag}${src}`;
+  };
+
   const lines = [
     `<dsh-memgraph-memory status="${status}">`,
-    '[参考边界] 以下为本机历史会话摘录（仅供参考，不代表已确认事实；若需核实细节可调用 memory_detail 查看原文）。',
+    '[参考边界] 以下为本机历史会话摘录（已按来源物理分离）。',
+    ANTI_REDUNDANT_TOOL_NOTE,
   ];
   if (prefs.length > 0) {
     lines.push('\n### 长期偏好');
     prefs.slice(0, 5).forEach((p) => lines.push(`- ${String(p).trim()}`));
   }
-  if (items.length > 0) {
-    lines.push('\n### 相关历史摘录');
-    items.slice(0, 6).forEach((m, idx) => {
-      const meta = [m.day, m.kind, m.attribution].filter(Boolean).join(' | ');
-      const prefix = meta ? `[${meta}] ` : '';
-      const idTag = m.event_id ? ` [id=${m.event_id}]` : '';
-      const src = m.source ? ` (溯源: ${m.source})` : '';
-      lines.push(`${idx + 1}. ${prefix}${String(m.summary).trim()}${idTag}${src}`);
-    });
+  if (cappedFacts.length > 0) {
+    lines.push('\n### 用户真实记录（User Facts & Tool Evidence）');
+    cappedFacts.forEach((m, idx) => lines.push(renderItem(m, idx)));
+  }
+  if (cappedAgent.length > 0) {
+    lines.push('\n### 过往助手输出（仅供参考 · 请独立重新判断）');
+    lines.push(ANTI_CONFIRMATION_BIAS_GUARDRAIL);
+    cappedAgent.forEach((m, idx) => lines.push(renderItem(m, idx)));
   }
   if (relatedPaths.length > 0) {
     lines.push(`\n### 相关本地路径\n${relatedPaths.map((p) => `- ${p}`).join('\n')}`);
@@ -291,7 +564,7 @@ function formatJudgedMemoryBlock(judged) {
   return lines.join('\n');
 }
 
-function formatFallbackMemoryBlock(queryRes, gateError = null) {
+export function formatFallbackMemoryBlock(queryRes, gateError = null, coverage = null) {
   const decision = queryRes?.decision || {};
   const detectedDays = Array.isArray(decision.detected_days) ? decision.detected_days : [];
   const hits = (Array.isArray(queryRes?.hits) ? queryRes.hits : []).filter(
@@ -301,49 +574,95 @@ function formatFallbackMemoryBlock(queryRes, gateError = null) {
   const errMsg = gateError ? String(gateError?.message ?? gateError) : '';
   const isTimeout = /timeout|abort/i.test(errMsg);
   const statusTag = isTimeout ? 'auxiliary_timeout' : 'auxiliary_error';
+  const covHint = formatCoverageHint(coverage);
+  const winLabel = formatTimeWindowLabel(detectedDays);
 
-  // If explicit date window was detected, still return grounded fallback + warning if gate failed
+  const renderSeparatedHits = (headerLine, statusAttr) => {
+    const factHits = hits.filter((h) => normalizeSourceOrigin(h.source_origin) !== 'agent_output').slice(0, 5);
+    const agentBudget = Math.min(2, Math.max(0, 5 - factHits.length));
+    const agentHits = hits.filter((h) => normalizeSourceOrigin(h.source_origin) === 'agent_output').slice(0, agentBudget);
+
+    const renderHit = (h, idx) => {
+      const origin = normalizeSourceOrigin(h.source_origin);
+      const kind = KIND_LABELS[h.event_kind] || h.node_type || '记录';
+      const tsTag = formatTimestampTag(h.occurred_at, h.day);
+      const meta = [tsTag, kind, SOURCE_ORIGIN_LABELS[origin], h.source_turns ? `${h.source_turns}轮` : ''].filter(Boolean).join(' | ');
+      const summary = String(h.summary || h.title || '').replace(/\s+/g, ' ').slice(0, 220);
+      const idTag = h.node_id ? ` [id=${h.node_id}]` : '';
+      const prov = Array.isArray(h.provenance) && h.provenance[0]
+        ? ` (溯源: ${h.provenance[0].source_path}${h.provenance[0].start_line ? `:L${h.provenance[0].start_line}` : ''})`
+        : '';
+      const extraParts = [];
+      if (Array.isArray(h.pitfalls) && h.pitfalls.length > 0) {
+        extraParts.push(`   - 踩坑/异常: ${h.pitfalls.slice(0, 2).map((x) => String(x).slice(0, 110)).join('；')}`);
+      }
+      if (Array.isArray(h.process_steps) && h.process_steps.length > 0) {
+        extraParts.push(`   - 过程/参数: ${h.process_steps.slice(0, 2).map((x) => String(x).slice(0, 110)).join('；')}`);
+      }
+      const baseLine = `${idx + 1}. [${meta}] ${h.title}: ${summary}${idTag}${prov}`;
+      return extraParts.length ? `${baseLine}\n${extraParts.join('\n')}` : baseLine;
+    };
+
+    const lines = [
+      `<dsh-memgraph-memory status="${statusAttr}"${winLabel ? ` window="${winLabel}"` : ''}>`,
+      headerLine,
+    ];
+    if (errMsg) {
+      lines.push(`[插件提示] 辅助裁决模型本次未返回（${errMsg}），已降级为图谱直出。`);
+    }
+    if (factHits.length > 0) {
+      lines.push('\n### 用户真实记录（User Facts & Tool Evidence）');
+      factHits.forEach((h, idx) => lines.push(renderHit(h, idx)));
+    }
+    if (agentHits.length > 0) {
+      lines.push('\n### 过往助手输出（仅供参考 · 请独立重新判断）');
+      lines.push(ANTI_CONFIRMATION_BIAS_GUARDRAIL);
+      agentHits.forEach((h, idx) => lines.push(renderHit(h, idx)));
+    }
+    if (covHint) {
+      lines.push(`\n[图谱覆盖] ${covHint}`);
+    }
+    lines.push('</dsh-memgraph-memory>');
+    return lines.join('\n');
+  };
+
+  // 1. Explicit date/month window detected
   if (detectedDays.length > 0) {
     if (hits.length === 0) {
       return [
         '<dsh-memgraph-memory status="empty_for_time_window">',
-        `[记忆检索结果] 在本地记忆图谱中按时间窗口 [${detectedDays.join(', ')}] 检索，命中 0 条记录。`,
+        `[记忆检索结果] 在本地记忆图谱中按时间窗口 [${winLabel}] 检索，命中 0 条记录。`,
+        covHint ? `[图谱覆盖与能力] ${covHint}` : '',
         errMsg ? `[插件提示] 辅助裁决模型本次未返回（${errMsg}），已降级为时间窗口直出。` : '',
-        '[使用说明] 请如实告知用户未查到该日期记录，不要拿其他日期凑数。',
+        '[使用说明] 请如实告知用户未查到该时间窗口记录，不要拿其他日期凑数。',
         '</dsh-memgraph-memory>',
       ].filter(Boolean).join('\n');
     }
-
-    const lines = [
-      `<dsh-memgraph-memory status="grounded_time_window" days="${detectedDays.join(',')}">`,
-      `[参考边界] 以下为时间窗口 [${detectedDays.join(', ')}] 的历史会话摘录（仅供参考，非已确认结论）：`,
-    ];
-    if (errMsg) {
-      lines.push(`[插件提示] 辅助裁决模型本次未返回（${errMsg}），已降级为时间窗口直出。`);
-    }
-    hits.slice(0, 5).forEach((h, idx) => {
-      const kind = KIND_LABELS[h.event_kind] || h.node_type || '记录';
-      const meta = [h.day, kind, h.source_turns ? `${h.source_turns}轮` : ''].filter(Boolean).join(' | ');
-      const summary = String(h.summary || h.title || '').replace(/\s+/g, ' ').slice(0, 220);
-      const prov = Array.isArray(h.provenance) && h.provenance[0]
-        ? ` (溯源: ${h.provenance[0].source_path}${h.provenance[0].start_line ? `:L${h.provenance[0].start_line}` : ''})`
-        : '';
-      lines.push(`${idx + 1}. [${meta}] ${h.title}: ${summary}${prov}`);
-    });
-    lines.push('</dsh-memgraph-memory>');
-    return lines.join('\n');
+    return renderSeparatedHits(
+      `[参考边界] 以下为时间窗口 [${winLabel}] 的事件级历史摘录（已按来源物理分离）：`,
+      'grounded_time_window',
+    );
   }
 
-  // No explicit date window, and auxiliary model timed out / failed -> emit explicit status notice
+  // 2. No explicit date window, BUT keyword/topic/project retrieval found relevant hits -> never discard them!
+  if (hits.length > 0) {
+    return renderSeparatedHits(
+      '[参考边界] 以下为按关键词/主题/项目名跨时间命中的历史摘录（已按来源物理分离）：',
+      'grounded_topic_fallback',
+    );
+  }
+
+  // 3. No hits and auxiliary model timed out / failed -> emit explicit status notice
   if (errMsg) {
     return [
       `<dsh-memgraph-memory status="${statusTag}">`,
       `[记忆插件状态异常] 本轮 dsh-memgraph 辅助裁决模型${isTimeout ? '响应超时' : '调用失败'}（${errMsg}），未能完成历史记忆筛选与注入。`,
+      covHint ? `[图谱覆盖] ${covHint}` : '',
       '[处理说明]',
       '1. 如果用户正在询问历史工作、过往项目或跨会话记忆，请明确告知用户：“本机记忆插件辅助模型响应超时/异常，本轮未能加载历史记忆，请重试（或在支持工具的模式下主动调用 memory_days / memory_query 查询）”，切勿回答“没有记忆插件”或“无法访问历史”。',
       '2. 如果用户的问题与历史记忆无关，请直接正常回答，无需提及本提示。',
       '</dsh-memgraph-memory>',
-    ].join('\n');
+    ].filter(Boolean).join('\n');
   }
 
   return '';
@@ -515,6 +834,47 @@ const TOOL_SPECS = [
         out.mermaid = mRes.data?.mermaid || '';
       }
       return { status: 200, data: out };
+    },
+  },
+  {
+    name: 'memory_recall_audit',
+    description: 'Inspect the physically isolated recall_audit log (what memory queries/reviews occurred recently without polluting memory_events).',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+      },
+    },
+    async invoke(daemonUrl, args, exec) {
+      const lim = Math.max(1, Math.min(100, Number(args?.limit) || 20));
+      return callDaemonJson(daemonUrl, 'GET', `/recall-audit?limit=${lim}`, { signal: exec?.signal });
+    },
+  },
+  {
+    name: 'memory_bundle_sync',
+    description: 'Export or import a portable JSON memory bundle for cross-PC / cross-sandbox continuity (idempotent merge).',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['export', 'import'] },
+        path: { type: 'string', description: 'Target file path for export or source JSON file path for import' },
+      },
+    },
+    async invoke(daemonUrl, args, exec) {
+      if (args?.action === 'export') {
+        const qs = args?.path ? `?out=${encodeURIComponent(String(args.path))}` : '';
+        return callDaemonJson(daemonUrl, 'GET', `/bundle/export${qs}`, { signal: exec?.signal });
+      }
+      if (!args?.path) {
+        return { status: 400, data: { error: 'path is required for import' } };
+      }
+      return callDaemonJson(daemonUrl, 'POST', '/bundle/import', {
+        body: { path: String(args.path) },
+        signal: exec?.signal,
+      });
     },
   },
 ];
@@ -742,6 +1102,7 @@ export function apply(ctx, config = {}) {
         const addr = server.address();
         bridgeServer = server;
         bridgePort = typeof addr === 'object' && addr ? addr.port : null;
+        server.unref?.();
         resolve(bridgePort);
       });
     });
@@ -767,6 +1128,8 @@ export function apply(ctx, config = {}) {
         const childEnv = {
           ...process.env,
           DSH_MEMGRAPH_DEFAULT_DATA_DIR: DEFAULT_PLUGIN_DATA_DIR,
+          DSH_MEMGRAPH_LOCAL_EMBEDDING: '1',
+          DSH_MEMGRAPH_GIT_ACTIVITY: '1',
         };
         if (portNum) {
           childEnv.DSH_MEMGRAPH_LLM_ENABLED = '1';
@@ -817,7 +1180,9 @@ export function apply(ctx, config = {}) {
     return undefined;
   }
 
-  const idleSyncDelayMs = Math.max(2000, Number(config.idleSyncDelayMs) || 8000);
+  const idleSyncDelayMs = Math.max(1500, Number(config.idleSyncDelayMs) || 3000);
+  const maxSyncWaitMs = Math.max(idleSyncDelayMs, Number(config.maxSyncWaitMs) || 12000);
+  let bgSyncFirstPendingAt = 0;
 
   function cancelPendingBgSync() {
     if (bgSyncTimer) {
@@ -826,23 +1191,31 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  function runBgSyncNow(sessionId) {
+    bgSyncTimer = null;
+    bgSyncFirstPendingAt = 0;
+    if (bgSyncInFlight) return;
+    bgSyncInFlight = true;
+    callDaemonJson(daemonUrl, 'POST', '/sync', {
+      body: { force: false, session_id: sessionId || undefined },
+      timeoutMs: 60000,
+    })
+      .catch(() => {})
+      .finally(() => {
+        bgSyncInFlight = false;
+      });
+  }
+
   function scheduleDebouncedSync(sessionId) {
-    // Letta sleep-time style trailing idle debounce: wait until conversation is idle,
-    // coalescing rapid multi-turn exchanges into one fast incremental delta sync.
+    // Trailing debounce with max-wait ceiling: coalesce rapid turns in 3s,
+    // but guarantee incremental flush within 12s even during continuous chatting.
     cancelPendingBgSync();
-    bgSyncTimer = setTimeout(() => {
-      bgSyncTimer = null;
-      if (bgSyncInFlight) return;
-      bgSyncInFlight = true;
-      callDaemonJson(daemonUrl, 'POST', '/sync', {
-        body: { force: false, session_id: sessionId || undefined },
-        timeoutMs: 60000,
-      })
-        .catch(() => {})
-        .finally(() => {
-          bgSyncInFlight = false;
-        });
-    }, idleSyncDelayMs);
+    const now = Date.now();
+    if (!bgSyncFirstPendingAt) bgSyncFirstPendingAt = now;
+    const elapsed = now - bgSyncFirstPendingAt;
+    const delay = elapsed >= maxSyncWaitMs ? 150 : Math.min(idleSyncDelayMs, maxSyncWaitMs - elapsed);
+    bgSyncTimer = setTimeout(() => runBgSyncNow(sessionId), delay);
+    bgSyncTimer.unref?.();
   }
 
   // Trigger background daemon check/start immediately on host boot
@@ -873,6 +1246,9 @@ export function apply(ctx, config = {}) {
       '/token-usage/reset',
       '/projects',
       '/preferences',
+      '/recall-audit',
+      '/bundle/export',
+      '/bundle/import',
       '/watch-roots/register',
       '/status',
       '/traces',
@@ -882,6 +1258,7 @@ export function apply(ctx, config = {}) {
       '/days',
       '/detail',
       '/export-graph',
+      '/push-context',
       '/query',
       '/sync',
       '/consolidate',
@@ -934,6 +1311,7 @@ export function apply(ctx, config = {}) {
             event_id: ev.event_id,
             day: ev.day,
             kind: KIND_LABELS[ev.event_kind] || ev.event_kind || '记录',
+            source_origin: normalizeSourceOrigin(ev.source_origin),
             title: String(ev.title || '').slice(0, 140),
             summary: String(ev.summary || '').replace(/\s+/g, ' ').slice(0, 420),
             decisions: Array.isArray(ev.decisions) ? ev.decisions.slice(0, 4) : [],
@@ -966,6 +1344,7 @@ export function apply(ctx, config = {}) {
             event_id: h.node_id,
             day: h.day || null,
             kind: KIND_LABELS[h.event_kind] || h.node_type || '记录',
+            source_origin: normalizeSourceOrigin(h.source_origin),
             title: String(h.title || '').slice(0, 140),
             summary: String(h.summary || '').replace(/\s+/g, ' ').slice(0, 360),
             related_paths: Array.isArray(h.related_paths) ? h.related_paths.slice(0, 4) : [],
@@ -996,6 +1375,7 @@ export function apply(ctx, config = {}) {
             event_id: ev.event_id,
             day: ev.day,
             kind: KIND_LABELS[ev.event_kind] || '记录',
+            source_origin: normalizeSourceOrigin(ev.source_origin),
             title: String(ev.title || '').slice(0, 140),
             summary: String(ev.summary || '').replace(/\s+/g, ' ').slice(0, 420),
             decisions: Array.isArray(ev.decisions) ? ev.decisions.slice(0, 4) : [],
@@ -1033,58 +1413,64 @@ export function apply(ctx, config = {}) {
     return Math.ceil(cjk * 0.7 + other * 0.28);
   }
 
-  async function judgeAndFormatMemory(userQuery, queryRes, daysList, projectsList, preferencesList, signal, sessionId, sessionRoute = null) {
+  async function judgeAndFormatMemory(userQuery, queryRes, daysList, projectsList, preferencesList, signal, sessionId, sessionRoute = null, coverage = null) {
     const decision = queryRes?.decision || {};
     const detectedDays = Array.isArray(decision.detected_days) ? decision.detected_days : [];
     const candidates = (Array.isArray(queryRes?.hits) ? queryRes.hits : [])
       .filter((h) => h && h.node_type !== 'community')
-      .slice(0, 6)
+      .slice(0, 5)
       .map((h) => {
         const temporalClaims = (Array.isArray(h.related_nodes) ? h.related_nodes : [])
           .filter((rn) => rn && rn.predicate)
-          .slice(0, 4)
+          .slice(0, 3)
           .map((rn) => ({
             predicate: rn.predicate,
             target: rn.label,
-            valid_at: rn.valid_at || null,
             invalid_at: rn.invalid_at || null,
           }));
         return {
           event_id: h.node_id || null,
           day: h.day || null,
+          occurred_at: h.occurred_at || null,
           kind: KIND_LABELS[h.event_kind] || h.node_type || '记录',
-          title: String(h.title || '').slice(0, 100),
-          summary: String(h.summary || '').replace(/\s+/g, ' ').slice(0, 220),
-          decisions: Array.isArray(h.decisions) ? h.decisions.slice(0, 3) : undefined,
+          source_origin: normalizeSourceOrigin(h.source_origin),
+          title: String(h.title || '').slice(0, 80),
+          summary: String(h.summary || '').replace(/\s+/g, ' ').slice(0, 140),
+          pitfalls: Array.isArray(h.pitfalls) && h.pitfalls.length ? h.pitfalls.slice(0, 2).map((x) => String(x).slice(0, 90)) : undefined,
+          process_steps: Array.isArray(h.process_steps) && h.process_steps.length ? h.process_steps.slice(0, 2).map((x) => String(x).slice(0, 90)) : undefined,
           temporal_claims: temporalClaims.length ? temporalClaims : undefined,
-          related_paths: Array.isArray(h.related_paths) ? h.related_paths.slice(0, 3) : [],
+          related_paths: Array.isArray(h.related_paths) ? h.related_paths.slice(0, 2) : [],
           source: Array.isArray(h.provenance) && h.provenance[0]
             ? `${h.provenance[0].source_path}${h.provenance[0].start_line ? `:L${h.provenance[0].start_line}` : ''}`
             : null,
         };
       });
-    const dayCoverage = (Array.isArray(daysList) ? daysList : [])
-      .filter((d) => Array.isArray(d.events) && d.events.length > 0)
-      .slice(0, 20)
-      .map((d) => ({
-        day: d.day,
-        overview: String(d.overview || '').slice(0, 110),
-      }));
+    const isMacro = MACRO_RETROSPECTIVE_RE.test(String(userQuery || ''));
+    const dayCoverage = (isMacro || candidates.length < 3)
+      ? (Array.isArray(daysList) ? daysList : [])
+          .filter((d) => (Array.isArray(d.events) ? d.events.length > 0 : Number(d.event_count || 0) > 0))
+          .slice(0, 12)
+          .map((d) => ({
+            day: d.day,
+            event_count: Array.isArray(d.events) ? d.events.length : Number(d.event_count || 0),
+            overview: String(d.overview || '').slice(0, 80),
+          }))
+      : [];
     const projectCoverage = (Array.isArray(projectsList) ? projectsList : [])
-      .slice(0, 12)
+      .slice(0, 8)
       .map((p) => ({
         name: p.name,
         path: p.path,
-        summary: String(p.summary || '').slice(0, 140),
+        summary: String(p.summary || '').slice(0, 90),
         event_count: p.event_count || 0,
       }));
     const standingPrefs = (Array.isArray(preferencesList) ? preferencesList : [])
-      .slice(0, 12)
+      .slice(0, 8)
       .map((p) => ({
         event_id: p.event_id,
         kind: KIND_LABELS[p.event_kind] || p.event_kind,
-        title: String(p.title || '').slice(0, 80),
-        summary: String(p.summary || '').slice(0, 160),
+        title: String(p.title || '').slice(0, 65),
+        summary: String(p.summary || '').slice(0, 110),
       }));
 
     if (candidates.length === 0 && detectedDays.length === 0 && dayCoverage.length === 0 && projectCoverage.length === 0 && standingPrefs.length === 0) {
@@ -1099,7 +1485,8 @@ export function apply(ctx, config = {}) {
       '3. 如果用户明确询问某个具体日期或历史事项，而候选与目录中都没有匹配记录，返回 {"inject": true, "status": "empty_for_time_window" 或 "no_relevant_hit", "note": "如实说明未查到，并简述当前记忆覆盖范围"}。',
       '4. 如果确实相关，挑选最相关的 1~6 条，去重后精炼重写：',
       '   - 禁止输出任何“置信度”数字；',
-      '   - 在 attribution 中明确标注来源主体（如“用户要求”、“技术决策”、“工具实测结果”、“助手处理记录”）；',
+      '   - 【物理分离约束】必须如实保留候选中的 source_origin（"user_fact" | "tool_log" | "agent_output"），严禁将 "agent_output" 伪装成 "user_fact"！优先保留 user_fact 与 tool_log；若 user_fact 已足够回答问题，请直接丢弃低价值 agent_output（agent_output 至多保留 2 条）；',
+      '   - 在 attribution 中明确标注来源主体（如“用户要求”、“技术决策”、“工具实测结果”、“助手过往推断”）；',
       '   - 优先体现最新状态演进（注意检查 decisions 与 temporal_claims 中的 invalid_at，如旧缺陷已被修复或旧方案已失效请明确标出）；',
       '   - 每条记忆尽量保留原始 event_id（便于主模型调用 memory_detail 深查原文）；',
       '   - 将与本轮相关的长期偏好与负向避坑约束（standing_preferences_and_constraints）单独放进 preferences，普通历史放进 memories，项目目录放进 related_paths。',
@@ -1116,14 +1503,14 @@ export function apply(ctx, config = {}) {
       '   注意：如果当前信息已足够、或本轮根本不需要历史记忆，请直接给出最终结果，不要无谓触发 need_more。',
       '   钻取格式：{"need_more": true, "queries": [str], "event_ids": [str], "days": ["YYYY-MM-DD"], "include_invalidated": bool}',
       '否则直接返回最终 JSON：',
-      '{"inject": bool, "status": "grounded"|"empty_for_time_window"|"no_relevant_hit", "preferences": [str], "memories": [{"event_id": str|null, "day": str, "kind": str, "attribution": str, "summary": str, "source": str|null}], "related_paths": [str], "note": str}',
+      '{"inject": bool, "status": "grounded"|"empty_for_time_window"|"no_relevant_hit", "preferences": [str], "memories": [{"event_id": str|null, "day": str, "occurred_at": str|null, "kind": str, "source_origin": "user_fact"|"tool_log"|"agent_output", "attribution": str, "summary": str, "source": str|null}], "related_paths": [str], "note": str}',
     ].join('\n');
 
     const stage2SystemPrompt = [
       ...baseRules,
       '你已经拿到展开后的完整记录（expanded_records），请直接给出最终综合判断，禁止再返回 need_more。',
       '仅返回 JSON：',
-      '{"inject": bool, "status": "grounded"|"empty_for_time_window"|"no_relevant_hit", "preferences": [str], "memories": [{"event_id": str|null, "day": str, "kind": str, "attribution": str, "summary": str, "source": str|null}], "related_paths": [str], "note": str}',
+      '{"inject": bool, "status": "grounded"|"empty_for_time_window"|"no_relevant_hit", "preferences": [str], "memories": [{"event_id": str|null, "day": str, "occurred_at": str|null, "kind": str, "source_origin": "user_fact"|"tool_log"|"agent_output", "attribution": str, "summary": str, "source": str|null}], "related_paths": [str], "note": str}',
     ].join('\n');
 
     let gateError = null;
@@ -1137,9 +1524,10 @@ export function apply(ctx, config = {}) {
           indexed_days_overview: dayCoverage,
           indexed_projects: projectCoverage,
           standing_preferences_and_constraints: standingPrefs,
+          coverage,
         }),
-        maxTokens: 900,
-        timeoutMs: 15000,
+        maxTokens: 600,
+        timeoutMs: 11000,
         signal,
         preferredRoute: sessionRoute,
         sessionId,
@@ -1157,8 +1545,8 @@ export function apply(ctx, config = {}) {
               candidates,
               expanded_records: expanded,
             }),
-            maxTokens: 1100,
-            timeoutMs: 15000,
+            maxTokens: 800,
+            timeoutMs: 11000,
             signal,
             preferredRoute: sessionRoute,
             sessionId,
@@ -1178,7 +1566,7 @@ export function apply(ctx, config = {}) {
       gateError = err;
       ctx.logger?.warn?.(`[dsh-memgraph] auxiliary memory gate fallback: ${String(err?.message ?? err)}`);
     }
-    return formatFallbackMemoryBlock(queryRes, gateError);
+    return formatFallbackMemoryBlock(queryRes, gateError, coverage);
   }
 
   if (autoInject) {
@@ -1236,9 +1624,18 @@ export function apply(ctx, config = {}) {
               const ok = await ensureDaemon();
               if (ok && !options.signal?.aborted) {
                 const reqId = `dsh-push-${randomUUID().slice(0, 8)}`;
-                const qResp = await callDaemonJson(daemonUrl, 'POST', '/query', {
+                const trimmedQuery = userQuery.slice(0, 1000);
+                // Single-roundtrip combined push-context call (graceful fallback to legacy /query on older daemons)
+                let queryRes = null;
+                let daysList = [];
+                let dayEvents = [];
+                let projectsList = [];
+                let preferencesList = [];
+                let coverage = null;
+
+                const pushResp = await callDaemonJson(daemonUrl, 'POST', '/push-context', {
                   body: {
-                    query: userQuery.slice(0, 1000),
+                    query: trimmedQuery,
                     session_id: sessionId,
                     request_id: reqId,
                     cwd,
@@ -1247,38 +1644,71 @@ export function apply(ctx, config = {}) {
                   },
                   requestId: reqId,
                   signal: options.signal,
-                  timeoutMs: 4000,
+                  timeoutMs: 3500,
                 });
 
-                const hasStrictDays = Array.isArray(qResp.data?.decision?.detected_days)
-                  && qResp.data.decision.detected_days.length > 0;
-                const [dResp, pResp, prefResp] = await Promise.all([
-                  hasStrictDays
-                    ? Promise.resolve({ status: 200, data: [] })
-                    : callDaemonJson(daemonUrl, 'GET', '/days', {
-                        signal: options.signal,
-                        timeoutMs: 2500,
-                      }).catch(() => ({ status: 200, data: [] })),
-                  callDaemonJson(daemonUrl, 'GET', '/projects', {
+                if (pushResp.status === 200 && pushResp.data?.query_result) {
+                  queryRes = pushResp.data.query_result;
+                  daysList = pushResp.data.days_overview || [];
+                  dayEvents = pushResp.data.day_events || [];
+                  projectsList = pushResp.data.projects || [];
+                  preferencesList = pushResp.data.preferences || [];
+                  coverage = pushResp.data.coverage || null;
+                } else {
+                  const qResp = await callDaemonJson(daemonUrl, 'POST', '/query', {
+                    body: {
+                      query: trimmedQuery,
+                      session_id: sessionId,
+                      request_id: reqId,
+                      cwd,
+                      top_k: 8,
+                      hydrate: false,
+                    },
+                    requestId: reqId,
                     signal: options.signal,
-                    timeoutMs: 2000,
-                  }).catch(() => ({ status: 200, data: { projects: [] } })),
-                  callDaemonJson(daemonUrl, 'GET', '/preferences', {
-                    signal: options.signal,
-                    timeoutMs: 2000,
-                  }).catch(() => ({ status: 200, data: { preferences: [] } })),
-                ]);
+                    timeoutMs: 3500,
+                  });
+                  queryRes = qResp.data;
+                  const [dResp, pResp, prefResp] = await Promise.all([
+                    callDaemonJson(daemonUrl, 'GET', '/days', { signal: options.signal, timeoutMs: 2000 }).catch(() => ({ data: [] })),
+                    callDaemonJson(daemonUrl, 'GET', '/projects', { signal: options.signal, timeoutMs: 2000 }).catch(() => ({ data: { projects: [] } })),
+                    callDaemonJson(daemonUrl, 'GET', '/preferences', { signal: options.signal, timeoutMs: 2000 }).catch(() => ({ data: { preferences: [] } })),
+                  ]);
+                  daysList = dResp.data || [];
+                  projectsList = pResp.data?.projects || [];
+                  preferencesList = prefResp.data?.preferences || [];
+                }
 
-                const memoryBlock = await judgeAndFormatMemory(
-                  userQuery.slice(0, 1000),
-                  qResp.data,
-                  dResp.data,
-                  pResp.data?.projects || [],
-                  prefResp.data?.preferences || [],
-                  options.signal,
-                  sessionId,
-                  currentRoute,
-                );
+                // 3-Tier Adaptive Fast-Path: eliminate auxiliary LLM latency on non-memory turns, crisp hits & compact overviews
+                const fastEval = evaluateFastPathTier(trimmedQuery, queryRes, { coverage, dayEvents });
+                let memoryBlock = '';
+                if (fastEval.tier === 'skip') {
+                  memoryBlock = '';
+                } else if (fastEval.tier === 'fast_overview') {
+                  memoryBlock = formatFastOverviewMemoryBlock({
+                    dayEvents,
+                    projects: projectsList,
+                    preferences: preferencesList,
+                    coverage,
+                  });
+                } else if (fastEval.tier === 'fast_inject') {
+                  memoryBlock = formatFastPathMemoryBlock(queryRes, {
+                    preferences: preferencesList,
+                    coverage,
+                  });
+                } else {
+                  memoryBlock = await judgeAndFormatMemory(
+                    trimmedQuery,
+                    queryRes,
+                    daysList,
+                    projectsList,
+                    preferencesList,
+                    options.signal,
+                    sessionId,
+                    currentRoute,
+                    coverage,
+                  );
+                }
                 // Cache immutable block for this user turn (preserves main-model Prompt Cache on tool continuations)
                 turnMemoryCache.set(turnKey, memoryBlock || '');
                 if (turnMemoryCache.size > 64) {

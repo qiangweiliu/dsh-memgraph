@@ -6,6 +6,7 @@ import hashlib
 import re
 from abc import abstractmethod
 from collections import defaultdict
+from datetime import datetime
 from typing import Any
 
 from dsh_memgraph.domain.config import SummarizationConfig
@@ -61,12 +62,54 @@ DECISION_CUES = (
     "decided", "chose", "switched to", "migrated to", "will use", "conclusion", "agreed",
 )
 
+NEGATIVE_CONSTRAINT_RE = re.compile(
+    r"(?:以后别|以后不要|不要再|千万别|切勿|禁止|不要擅自|别自动|这个方向不对|别这样|不要这么做|别再|不要直接"
+    r"|never\s+|don't\s+ever|stop\s+doing|wrong\s+direction|do\s+not\s+auto)",
+    re.IGNORECASE,
+)
+PREFERENCE_CUE_RE = re.compile(
+    r"(?:以后都|以后请|默认用|默认使用|我习惯|偏好|统一用|一律用|保持简洁|请始终"
+    r"|always\s+use|i\s+prefer|by\s+default)",
+    re.IGNORECASE,
+)
+PITFALL_CUE_RE = re.compile(
+    r"(?:报错|失败|踩坑|进坑|避坑|超时|不生效|冲突|异常|错误|回滚|走不通|死锁|泄漏|阻塞|403|404|500|->\s*ERROR"
+    r"|error|failed|exception|timeout|blocked|workaround|traceback)",
+    re.IGNORECASE,
+)
+PROCESS_STEP_CUE_RE = re.compile(
+    r"(?:尝试|试了|排查|定位到|改用|改为|调整为|调大|调小|参数|配置为|设为|切换|重试|验证|通过|第一步|第二步|->\s*OK"
+    r"|tried|switched|tuned|configured|verified|fallback)",
+    re.IGNORECASE,
+)
+PARAM_ADJUST_RE = re.compile(
+    r"(?:\b\d+\s*(?:ms|s|sec|mb|gb|kb|px|hz|port)\b|(?:端口|超时|阈值|并发|连接池|缓存|步长|参数|批次)[^\n]{0,16}\d+)",
+    re.IGNORECASE,
+)
+
 STOPWORDS = {
     "the", "and", "for", "with", "that", "this", "from", "into", "have", "has",
     "was", "were", "are", "not", "but", "can", "will", "should", "about", "today",
     "user", "assistant", "system", "http", "https", "true", "false", "none", "null",
     "src", "docs", "workspaces", "services",
+    "let", "now", "here", "then", "also", "just", "only", "still", "note", "step",
+    "item", "line", "file", "code", "loop", "build", "box", "use", "used", "uses",
+    "get", "set", "new", "old", "all", "one", "two", "see", "yes", "may", "need",
+    "want", "make", "work", "time", "part", "case", "type", "mode", "list", "data",
+    "text", "info", "next", "last", "first", "run", "running", "check", "found",
+    "output", "input", "result", "error", "warning", "status", "value", "name",
+    "path", "dir", "root", "test", "tests", "done", "ok", "yes", "please",
 }
+
+INVALID_CLAIM_TERMS = STOPWORDS | {
+    "blocking", "non-blocking", "token-based", "default", "standard", "custom",
+    "local", "global", "current", "existing", "previous", "simple", "direct",
+    "function", "method", "class", "module", "script", "command", "query",
+    "process", "thread", "window", "screen", "message", "event", "record",
+}
+
+LINE_NUMBER_TOKEN_RE = re.compile(r"^L\d+(?:-L?\d+)?$", re.IGNORECASE)
+VALID_ENTITY_CHARS_RE = re.compile(r"[A-Za-z\u4e00-\u9fff]")
 
 # Write-Gate Noise & Self-Pollution Patterns
 TRIVIAL_SMOKE_RE = re.compile(
@@ -83,19 +126,33 @@ SCAFFOLD_LINE_RE = re.compile(
 )
 META_MEMORY_QUERY_RE = re.compile(
     r"(?:"
-    r"dsh\s*(?:在)?(?:当前|这台|本机)?\s*(?:pc|电脑|机器)?\s*(?:上)?(?:完成了|做过|做了)(?:哪些|那些|什么)任务"
-    r"|(?:今天|昨天|前天|最近\d*天?|本周|上周)\s*(?:完成了|做过|做了|干了)(?:哪些|那些|什么)(?:任务|事情|事)?"
+    r"(?:dsh\s*)?(?:在)?(?:当前|这个|这台|本机)\s*(?:pc|电脑|机器)\s*(?:上)?\s*(?:完成了|做过|做了|干了)(?:哪些|那些|什么)?(?:工作|任务|事情|事)?"
+    r"|dsh\s*(?:在)?(?:当前|这个|这台|本机)?\s*(?:pc|电脑|机器)?\s*(?:上)?(?:完成了|做过|做了)(?:哪些|那些|什么)(?:工作|任务)"
+    r"|(?:今天|昨天|前天|最近\d*天?|本周|上周)\s*(?:完成了|做过|做了|干了)(?:哪些|那些|什么)(?:任务|工作|事情|事)?"
     r"|查(?:一下|看|找)?(?:本机|历史|之前的)?(?:任务|记忆|记录)"
-    r"|(?:what|which)\s+tasks?\s+(?:did\s+)?(?:dsh|you|we)\s+(?:do|complete|finish)"
+    r"|(?:记忆图谱插件|全局记忆插件|记忆图谱|记忆插件).*(?:负面|正面|优缺点|影响|作用|怎么样|评价)"
+    r"|(?:what|which)\s+(?:tasks?|work|projects?)\s+(?:did\s+)?(?:dsh|you|we|i)\s+(?:do|complete|finish)"
     r")",
     re.IGNORECASE,
 )
 SELF_ECHO_PHRASES = (
     "<dsh-memgraph-memory>",
+    "<dsh-memgraph-memory ",
     "根据本机 DSH 会话历史记忆图谱",
     "根据本机记忆图谱",
     "根据本机的记忆图谱",
+    "根据本机图谱",
+    "根据记忆图谱",
     "记忆图谱记录",
+    "已被写门控自动过滤",
+    "连通性测试或元查询",
+    "没有查到实质性任务记录",
+    "memory_recall_audit",
+    "memory_graph_stats",
+    "[id=evt:",
+    "[反确认偏误约束]",
+    "关于记忆的元记忆",
+    "自引用链",
     "dsh-memgraph 全局记忆图谱",
     "我没有访问你本地PC",
     "我没有访问你本地 PC",
@@ -105,6 +162,26 @@ SELF_ECHO_PHRASES = (
     "No substantive task has been started",
     "connectivity/smoke-test",
 )
+
+
+def classify_source_origin(records: list[RawMemoryRecord], requested: str | None = None) -> str:
+    """Physically separate user-grounded facts from objective tool logs and pure agent outputs.
+
+    Guardrail: if no real `user` record backs the event, it can NEVER be labeled `user_fact`.
+    """
+    roles = {r.role for r in records if r.content.strip()}
+    has_user = "user" in roles
+    has_tool = "tool" in roles
+    req = (requested or "").strip().lower()
+    if req in {"user_fact", "tool_log", "agent_output"}:
+        if req == "user_fact" and not has_user:
+            return "tool_log" if has_tool else "agent_output"
+        return req
+    if has_user:
+        return "user_fact"
+    if has_tool:
+        return "tool_log"
+    return "agent_output"
 
 
 class DayExtractor(DayExtractorPort):
@@ -127,29 +204,70 @@ def extract_paths(text: str, cwd: str | None = None) -> list[str]:
     return paths
 
 
+def _is_valid_entity_token(raw: str) -> bool:
+    token = raw.strip().strip(".,;:!?\"'()[]{}")
+    if len(token) < 2 or len(token) > 36:
+        return False
+    if "," in token or " " in token or "\t" in token:
+        return False
+    if not VALID_ENTITY_CHARS_RE.search(token):
+        return False
+    if LINE_NUMBER_TOKEN_RE.match(token):
+        return False
+    low = token.lower()
+    if low in STOPWORDS or low.startswith("202"):
+        return False
+    if low in {"dsh-session", "user", "assistant", "compaction", "tool", "error", "ok"}:
+        return False
+    return True
+
+
 def extract_entities(records: list[RawMemoryRecord]) -> list[str]:
     counts: dict[str, int] = defaultdict(int)
     for rec in records:
         for tag in rec.tags:
             t = tag.strip()
-            if len(t) >= 2 and t not in {"dsh-session", "user", "assistant", "compaction"}:
+            if _is_valid_entity_token(t):
                 counts[t] += 3
         for m in BACKTICK_RE.findall(rec.content):
             token = m.strip()
-            if "/" not in token and "\\" not in token and len(token) <= 32:
+            if "/" not in token and "\\" not in token and _is_valid_entity_token(token):
                 counts[token] += 3
         for m in HASHTAG_RE.findall(rec.content):
-            counts[m] += 3
+            if _is_valid_entity_token(m):
+                counts[m] += 3
         for m in TECH_TOKEN_RE.findall(rec.content):
-            low = m.lower()
-            if low in STOPWORDS or low.startswith("202"):
+            if not _is_valid_entity_token(m):
                 continue
-            if any(c.isupper() for c in m[1:]) or "_" in m or "-" in m or m[0].isupper():
+            if any(c.isupper() for c in m[1:]) or "_" in m or "-" in m or "." in m:
+                counts[m] += 2
+            elif m.isupper() and len(m) >= 2:
                 counts[m] += 2
             else:
                 counts[m] += 1
     ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
     return [k for k, score in ranked if score >= 2][:14]
+
+
+def _is_valid_claim_term(term: str, *, require_tech_shape: bool = False) -> bool:
+    cleaned = term.strip().strip("`.,;:!?\"'()[]{}")
+    if len(cleaned) < 2 or len(cleaned) > 36:
+        return False
+    low = cleaned.lower()
+    if low in INVALID_CLAIM_TERMS or low.startswith("202"):
+        return False
+    if LINE_NUMBER_TOKEN_RE.match(cleaned):
+        return False
+    if require_tech_shape:
+        # Avoid capturing generic lowercase English prose ("loop uses PeekMessage", "now uses blocking")
+        has_tech_shape = (
+            any(ch in cleaned for ch in ("-", "_", ".", "/"))
+            or any(c.isupper() for c in cleaned)
+            or any(c.isdigit() for c in cleaned)
+        )
+        if not has_tech_shape:
+            return False
+    return True
 
 
 def extract_fact_claims(cluster: list[RawMemoryRecord]) -> list[FactClaim]:
@@ -158,8 +276,13 @@ def extract_fact_claims(cluster: list[RawMemoryRecord]) -> list[FactClaim]:
     for rec in cluster:
         for pattern, predicate in CLAIM_PATTERNS:
             for match in pattern.finditer(rec.content):
-                subj = match.group("subj").strip()
-                obj = match.group("obj").strip()
+                subj = match.group("subj").strip().strip("`.,;:!?\"'()[]{}")
+                obj = match.group("obj").strip().strip("`.,;:!?\"'()[]{}")
+                require_shape = predicate == "uses_tech"
+                if not _is_valid_claim_term(subj, require_tech_shape=require_shape):
+                    continue
+                if not _is_valid_claim_term(obj, require_tech_shape=False):
+                    continue
                 key = (subj.lower(), predicate, obj.lower())
                 if subj.lower() != obj.lower() and key not in seen:
                     seen.add(key)
@@ -208,6 +331,83 @@ def _jaccard(a: set[str], b: set[str]) -> float:
     return inter / union if union else 0.0
 
 
+TITLE_BOILERPLATE_PREFIX_RE = re.compile(
+    r"^(?:User\s*\([^)]*\)\s*:\s*|Assistant\s*:\s*|先说结论[：:]\s*|好的[，,。！!]?\s*|收到[，,。！!]?\s*|按\s*Skill\s*规则[，,]?\s*)",
+    re.IGNORECASE,
+)
+
+
+def _parse_iso_seconds(ts: str | None) -> float | None:
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _clean_title_prefix(text: str) -> str:
+    cleaned = text.lstrip("#-*• ").strip().strip('"“”')
+    cleaned = TITLE_BOILERPLATE_PREFIX_RE.sub("", cleaned).strip().strip('"“”')
+    return cleaned
+
+
+def _split_session_into_episodes(
+    session_recs: list[RawMemoryRecord],
+    *,
+    time_gap_seconds: float = 1200.0,
+    max_records_per_episode: int = 10,
+) -> list[list[RawMemoryRecord]]:
+    """Segment a long session chronologically into fine-grained event-level episodes.
+
+    Splits on:
+    1. Idle time gap >= 20 minutes (once current episode has >= 2 records);
+    2. Clear topic shift on a new user turn (token Jaccard < 0.12 when episode has >= 2 user turns or >= 6 records);
+    3. Episode window ceiling (>= 10 records) when a new user turn begins.
+    """
+    ordered = sorted(session_recs, key=lambda r: (r.timestamp or "", r.start_line or 0))
+    if len(ordered) <= 3:
+        return [ordered]
+
+    episodes: list[list[RawMemoryRecord]] = []
+    cur: list[RawMemoryRecord] = []
+    cur_user_tokens: set[str] = set()
+    cur_user_turns = 0
+    last_ts: float | None = None
+
+    for rec in ordered:
+        rec_ts = _parse_iso_seconds(rec.timestamp)
+        should_split = False
+
+        if cur:
+            if last_ts is not None and rec_ts is not None and (rec_ts - last_ts) >= time_gap_seconds and len(cur) >= 2:
+                should_split = True
+            elif rec.role == "user":
+                rec_toks = _token_set_for_dedup(rec.content[:240])
+                if len(cur) >= max_records_per_episode:
+                    should_split = True
+                elif (cur_user_turns >= 2 or len(cur) >= 6) and len(rec_toks) >= 3 and len(cur_user_tokens) >= 3:
+                    if _jaccard(rec_toks, cur_user_tokens) < 0.12:
+                        should_split = True
+
+        if should_split:
+            episodes.append(cur)
+            cur = []
+            cur_user_tokens = set()
+            cur_user_turns = 0
+
+        cur.append(rec)
+        if rec.role == "user":
+            cur_user_turns += 1
+            cur_user_tokens |= _token_set_for_dedup(rec.content[:240])
+        if rec_ts is not None:
+            last_ts = rec_ts
+
+    if cur:
+        episodes.append(cur)
+    return episodes
+
+
 class HeuristicExtractor(DayExtractor):
     """Zero-dependency offline daily extractor with Admission Write Gate & Intra-Day Deduplication."""
 
@@ -239,6 +439,11 @@ class HeuristicExtractor(DayExtractor):
             if ev is not None:
                 raw_events.append(ev)
 
+        # Promote implicit user preferences / negative constraints spoken mid-task into standing decay-exempt rules
+        existing_standing = {e.title for e in raw_events if e.event_kind in {"preference", "constraint"}}
+        standing_rules = self._extract_implicit_standing_rules(day, filtered, existing_standing)
+        raw_events.extend(standing_rules)
+
         events = self._deduplicate_events(raw_events)[: self.config.max_events_per_day]
         events.sort(key=lambda e: (-e.importance, e.event_id))
 
@@ -266,19 +471,46 @@ class HeuristicExtractor(DayExtractor):
 
     @staticmethod
     def _admit_cluster(cluster: list[RawMemoryRecord]) -> bool:
-        """A-MAC / CoALA inspired Write Gate: reject smoke tests, scaffold-only chunks, and meta-memory queries."""
+        """Orthogonal Deny-First Write Gate:
+        1. Hard-deny pure smoke tests, pure meta-memory read/critique queries, and pure self-echoes FIRST
+           (never overridden by `memory_*` tools or session paths quoted inside assistant replies).
+        2. Admit real work, implicit user preferences/constraints, non-memory tool executions, and param tweaks.
+        """
         user_recs = [r for r in cluster if r.role == "user"]
         user_texts = [r.content.strip() for r in user_recs if r.content.strip()]
+        non_memory_tool_exec = any(
+            r.role == "tool"
+            and r.content.strip()
+            and "[Tool Observation: memory_" not in r.content
+            for r in cluster
+        )
 
-        # 1. Reject pure smoke-test / connectivity ping sessions
-        if user_texts and all(TRIVIAL_SMOKE_RE.match(t) for t in user_texts):
+        # 1. HARD DENY: pure meta-memory read/evaluation queries (e.g. "今天做了什么", "在这个pc上做过什么", "记忆插件负面作用")
+        if user_texts and all(META_MEMORY_QUERY_RE.search(t) for t in user_texts) and not non_memory_tool_exec:
             return False
 
-        # 2. Reject pure meta-memory read queries (asking the memory plugin what it remembers is a READ, not a new event!)
-        if user_texts and all(META_MEMORY_QUERY_RE.search(t) for t in user_texts):
+        # 2. HARD DENY: pure smoke-test / connectivity ping sessions
+        if user_texts and all(TRIVIAL_SMOKE_RE.match(t) for t in user_texts) and not non_memory_tool_exec:
             return False
 
-        # 3. Ensure at least one substantive non-scaffold, non-echo sentence survives
+        # 3. HARD DENY: assistant-only clusters whose sentences are all memory-echo / scaffold boilerplate
+        if not user_texts and not non_memory_tool_exec:
+            if all(any(p in r.content for p in SELF_ECHO_PHRASES) for r in cluster if r.content.strip()):
+                return False
+
+        # 4. ADMIT: implicit user preferences, negative corrective constraints, concrete tool execution, or param tweaks
+        has_implicit_rule = any(
+            NEGATIVE_CONSTRAINT_RE.search(t) or PREFERENCE_CUE_RE.search(t)
+            for t in user_texts
+        )
+        has_user_param_or_path = any(
+            PARAM_ADJUST_RE.search(r.content) or bool(extract_paths(r.content))
+            for r in user_recs
+        )
+        if has_implicit_rule or non_memory_tool_exec or has_user_param_or_path:
+            return True
+
+        # 5. Ensure at least one substantive non-scaffold, non-echo sentence survives
         substantive = []
         for rec in cluster:
             for line in re.split(r"[\n。！？!?]+", rec.content):
@@ -289,6 +521,57 @@ class HeuristicExtractor(DayExtractor):
                     continue
                 substantive.append(cleaned)
         return len(substantive) > 0
+
+    @staticmethod
+    def _extract_implicit_standing_rules(
+        day: str,
+        records: list[RawMemoryRecord],
+        existing_standing_titles: set[str],
+    ) -> list[MemoryEvent]:
+        """Extract standalone decay-exempt preference/constraint events from casual mid-task user corrections."""
+        rules: list[MemoryEvent] = []
+        seen_norm: set[str] = {t.lower() for t in existing_standing_titles}
+        for rec in records:
+            if rec.role != "user":
+                continue
+            for raw_s in re.split(r"[\n。！？!?]+", rec.content):
+                cleaned = _clean_title_prefix(raw_s)
+                if len(cleaned) < 6 or len(cleaned) > 160:
+                    continue
+                if _is_scaffold_or_echo_sentence(cleaned) or META_MEMORY_QUERY_RE.search(cleaned):
+                    continue
+                is_constraint = bool(NEGATIVE_CONSTRAINT_RE.search(cleaned))
+                is_pref = bool(PREFERENCE_CUE_RE.search(cleaned))
+                if not (is_constraint or is_pref):
+                    continue
+                title = cleaned[:68] + ("..." if len(cleaned) > 68 else "")
+                if title.lower() in seen_norm:
+                    continue
+                seen_norm.add(title.lower())
+                kind = "constraint" if is_constraint else "preference"
+                seed = f"{day}:rule:{kind}:{rec.record_id}:{title}"
+                rules.append(
+                    MemoryEvent(
+                        event_id=f"evt:{day}:{hashlib.sha1(seed.encode('utf-8')).hexdigest()[:10]}",
+                        day=day,
+                        title=title,
+                        summary=cleaned,
+                        occurred_at=rec.timestamp or f"{day}T00:00:00",
+                        importance=0.92 if is_constraint else 0.90,
+                        event_kind=kind,
+                        source_origin="user_fact",
+                        source_turns=1,
+                        confidence=0.94 if is_constraint else 0.92,
+                        decisions=[cleaned],
+                        pitfalls=[cleaned] if is_constraint else [],
+                        entities=extract_entities([rec]),
+                        related_paths=extract_paths(rec.content, rec.cwd),
+                        provenance=build_provenance_pointers([rec]),
+                    )
+                )
+                if len(rules) >= 6:
+                    return rules
+        return rules
 
     @staticmethod
     def _cluster_records(records: list[RawMemoryRecord]) -> list[list[RawMemoryRecord]]:
@@ -305,13 +588,16 @@ class HeuristicExtractor(DayExtractor):
                 grouped[key] = []
                 order.append(key)
             grouped[key].append(rec)
-        return [grouped[k] for k in order]
+        episodes: list[list[RawMemoryRecord]] = []
+        for k in order:
+            episodes.extend(_split_session_into_episodes(grouped[k]))
+        return episodes
 
     @staticmethod
     def _extract_cluster(day: str, index: int, cluster: list[RawMemoryRecord]) -> MemoryEvent | None:
         # Prioritize user utterances first so titles reflect the actual user goal rather than assistant boilerplate
         ordered_recs = sorted(cluster, key=lambda r: (0 if r.role == "user" else 1 if r.role == "summary" else 2, r.timestamp))
-        sentences: list[str] = []
+        tagged_sentences: list[tuple[str, str]] = []
         for rec in ordered_recs:
             for raw_s in re.split(r"[\n。！？!?]+", rec.content):
                 cleaned = raw_s.strip()
@@ -321,19 +607,25 @@ class HeuristicExtractor(DayExtractor):
                     continue
                 if TRIVIAL_SMOKE_RE.match(cleaned):
                     continue
-                sentences.append(cleaned)
+                tagged_sentences.append((rec.role, cleaned))
 
-        if not sentences:
+        if not tagged_sentences:
             return None
 
-        best_sentence = sentences[0].lstrip("#-*• ").strip()
+        sentences = [s for _, s in tagged_sentences]
+        best_sentence = _clean_title_prefix(tagged_sentences[0][1]) or tagged_sentences[0][1].lstrip("#-*• ").strip()
         best_score = -999
-        for s in sentences:
-            clean_s = s.lstrip("#-*• ").strip()
+        for role, s in tagged_sentences:
+            clean_s = _clean_title_prefix(s)
             if len(clean_s) < 6:
                 continue
             low = clean_s.lower()
             score = sum(2 for kw in HIGH_SIGNAL_KEYWORDS if kw in low)
+            # Strongly favor actual user prompts for event titles over verbose assistant narration
+            if role == "user":
+                score += 6
+            elif role == "tool":
+                score -= 2
             if s.startswith("#") and not SCAFFOLD_LINE_RE.match(s):
                 score += 2
             # Penalize sentences citing a DIFFERENT historical date so quoted history never becomes today's title
@@ -354,9 +646,22 @@ class HeuristicExtractor(DayExtractor):
             and not any(d != day for d in DATE_TOKEN_RE.findall(s))
         ][:5]
 
+        pitfalls: list[str] = []
+        process_steps: list[str] = []
+        for role, s in tagged_sentences:
+            cleaned_s = (_clean_title_prefix(s) or s.lstrip("#-*• ").strip())[:180]
+            if not cleaned_s or any(d != day for d in DATE_TOKEN_RE.findall(cleaned_s)):
+                continue
+            if (role == "tool" and "-> ERROR" in s) or PITFALL_CUE_RE.search(cleaned_s):
+                if cleaned_s not in pitfalls and len(pitfalls) < 4:
+                    pitfalls.append(cleaned_s)
+            if (role == "tool" and "-> OK" in s) or PROCESS_STEP_CUE_RE.search(cleaned_s) or PARAM_ADJUST_RE.search(cleaned_s):
+                if cleaned_s not in process_steps and cleaned_s != title and len(process_steps) < 5:
+                    process_steps.append(cleaned_s)
+
         summary_parts: list[str] = []
         for s in sentences[:5]:
-            cleaned = s.lstrip("#-*• ").strip()
+            cleaned = _clean_title_prefix(s) or s.lstrip("#-*• ").strip()
             if cleaned and cleaned not in summary_parts:
                 summary_parts.append(cleaned)
         summary_text = "；".join(summary_parts)[:380]
@@ -370,31 +675,47 @@ class HeuristicExtractor(DayExtractor):
         entities = extract_entities(cluster)
         claims = extract_fact_claims(cluster)
         provenance = build_provenance_pointers(cluster)
-        occurred_at = sorted(r.timestamp for r in cluster if r.timestamp)[-1] if cluster else f"{day}T00:00:00"
+        # Anchor episode occurred_at to its starting timestamp (earliest substantive record in episode)
+        timestamps = sorted(r.timestamp for r in cluster if r.timestamp)
+        occurred_at = timestamps[0] if timestamps else f"{day}T00:00:00"
 
         combined_low = " ".join(sentences).lower()
         kw_hits = sum(1 for kw in HIGH_SIGNAL_KEYWORDS if kw in combined_low)
         source_turns = len(cluster)
 
-        if claims or len(decisions) >= 1:
+        user_only_text = " ".join(s for role, s in tagged_sentences if role == "user")
+        if user_only_text and NEGATIVE_CONSTRAINT_RE.search(user_only_text) and len(cluster) <= 3:
+            event_kind = "constraint"
+        elif user_only_text and PREFERENCE_CUE_RE.search(user_only_text) and len(cluster) <= 3:
+            event_kind = "preference"
+        elif claims or len(decisions) >= 1:
             event_kind = "decision"
-        elif kw_hits >= 1 or source_turns >= 3 or len(related_paths) >= 2:
+        elif kw_hits >= 1 or source_turns >= 3 or len(related_paths) >= 2 or len(process_steps) >= 1 or len(pitfalls) >= 1:
             event_kind = "task"
         else:
             event_kind = "discussion"
 
-        has_user_grounding = any(r.role == "user" for r in cluster)
+        source_origin = classify_source_origin(cluster)
+        has_user_grounding = source_origin == "user_fact"
+        base_conf = 0.68 if has_user_grounding else (0.58 if source_origin == "tool_log" else 0.45)
         confidence = round(
             min(
-                0.96,
-                0.55
-                + (0.15 if has_user_grounding else 0.0)
+                0.96 if has_user_grounding else (0.82 if source_origin == "tool_log" else 0.68),
+                base_conf
                 + min(0.16, 0.03 * source_turns)
                 + min(0.10, 0.02 * kw_hits),
             ),
             2,
         )
         importance = min(0.98, round(0.45 + 0.08 * kw_hits + 0.04 * min(source_turns, 5), 2))
+        if event_kind == "constraint" and has_user_grounding:
+            importance = max(importance, 0.92)
+            confidence = max(confidence, 0.94)
+        elif event_kind == "preference" and has_user_grounding:
+            importance = max(importance, 0.90)
+            confidence = max(confidence, 0.92)
+        if source_origin == "agent_output":
+            importance = round(importance * 0.72, 2)
 
         seed = f"{day}:{index}:{cluster[0].record_id}:{title}"
         event_id = f"evt:{day}:{hashlib.sha1(seed.encode('utf-8')).hexdigest()[:10]}"
@@ -407,9 +728,12 @@ class HeuristicExtractor(DayExtractor):
             occurred_at=occurred_at,
             importance=importance,
             event_kind=event_kind,
+            source_origin=source_origin,
             source_turns=source_turns,
             confidence=confidence,
             decisions=decisions,
+            pitfalls=pitfalls,
+            process_steps=process_steps,
             fact_claims=claims,
             entities=entities,
             related_paths=related_paths,
@@ -452,6 +776,12 @@ class HeuristicExtractor(DayExtractor):
                 for dec in ev.decisions:
                     if dec not in base.decisions:
                         base.decisions.append(dec)
+                for pf in ev.pitfalls:
+                    if pf not in base.pitfalls and len(base.pitfalls) < 6:
+                        base.pitfalls.append(pf)
+                for ps in ev.process_steps:
+                    if ps not in base.process_steps and len(base.process_steps) < 8:
+                        base.process_steps.append(ps)
                 for cl in ev.fact_claims:
                     if cl not in base.fact_claims:
                         base.fact_claims.append(cl)
@@ -473,14 +803,41 @@ class LLMExtractor(DayExtractor):
         self._prior_context = list(prior_items or [])
 
     def extract_day(self, day: str, records: list[RawMemoryRecord]) -> DaySummary:
-        if not self.llm.is_available() or not records:
+        if not records:
             return self._fallback.extract_day(day, records)
+        # Pre-apply deterministic Deny-First Write Gate BEFORE spending any LLM tokens!
+        clean_records = [
+            r
+            for r in records
+            if len(r.content.strip()) >= self.config.min_record_chars
+            and not any(p in r.content for p in SELF_ECHO_PHRASES)
+        ]
+        admitted_records: list[RawMemoryRecord] = []
+        for cluster in HeuristicExtractor._cluster_records(clean_records):
+            if HeuristicExtractor._admit_cluster(cluster):
+                admitted_records.extend(cluster)
+        if not admitted_records:
+            return DaySummary(
+                day=day,
+                overview=f"{day} 仅包含连通性测试或元查询，无实质任务记录。",
+                events=[],
+                source_files=sorted({r.source_path for r in records}),
+                record_count=len(records),
+            )
+        if not self.llm.is_available():
+            return self._fallback.extract_day(day, admitted_records)
         try:
-            return self._extract_via_llm(day, records)
+            return self._extract_via_llm(day, admitted_records, total_source_records=len(records))
         except Exception:
-            return self._fallback.extract_day(day, records)
+            return self._fallback.extract_day(day, admitted_records)
 
-    def _extract_via_llm(self, day: str, records: list[RawMemoryRecord]) -> DaySummary:
+    def _extract_via_llm(
+        self,
+        day: str,
+        records: list[RawMemoryRecord],
+        *,
+        total_source_records: int | None = None,
+    ) -> DaySummary:
         by_id = {r.record_id: r for r in records}
         batches = self._build_llm_batches(records, max_records=36, max_chars=14000)
 
@@ -492,8 +849,12 @@ class LLMExtractor(DayExtractor):
             "即使只是阶段性操作，也要作为工作日志（task/worklog）保留下来，绝不要以“不够长期”为由丢弃！\n"
             "2. **仅过滤纯噪声与自我指涉**：只跳过纯连通性测试（如 hi/test/123）、无实质内容的寒暄、反复出现的常驻系统/方法论模板提示词，"
             "以及“盘点本机历史记忆”的元查询及其盘点回声。\n"
-            "3. **保留负向约束与踩坑教训（Anti-Patterns）**：除了正向结论，还要明确记录失败原因、限制条件和“不能怎么做”（写入 decisions 或标记为 constraint）。\n"
-            "4. **严格区分发言主体**：在 summary 中明确区分“用户诉求/已确认决定”与“助手执行/分析/待确认推测”。\n"
+            "3. **保留负向约束、踩坑教训与试错过程（Anti-Patterns & Process）**：除了正向结论，还要把踩过的坑/报错写入 \"pitfalls\"，把尝试过的路径/临时调整的参数写入 \"process_steps\"，把用户口头纠偏（如“以后别这样”“这个方向不对”“默认用 X”）单独标记为 \"constraint\" 或 \"preference\"。\n"
+            "4. **严格物理区分来源主体（source_origin）**：每条事件必须标注 \"source_origin\": \"user_fact\"|\"tool_log\"|\"agent_output\"：\n"
+            "   - \"user_fact\"：有明确用户诉求、用户经历或用户确认决定的事件；\n"
+            "   - \"tool_log\"：纯工具客观执行观测（报错/构建/测试结果）；\n"
+            "   - \"agent_output\"：仅来自助手分析、猜测或总结而未经用户确认的内容（绝不可标成 user_fact！）。\n"
+            "   同时在 summary 中明确区分“用户诉求/事实”与“助手分析”。\n"
             "5. **按真实主题切分与同日原地合并**：同一会话包含多个主题时拆成独立事件；若本批记录是当天已有事件（prior_open_items 中同日条目）的延续，"
             "请在该事件上填写 \"merge_into_event_id\": \"evt:...\"，系统会将其原地合并而非重复新建碎片事件。\n"
             "6. **跨会话状态演进（ADD / UPDATE / RESOLVE）**：对照 prior_open_items，若今天修复了旧缺陷、完成了待办或推翻了旧方案，"
@@ -503,7 +864,8 @@ class LLMExtractor(DayExtractor):
             "仅返回 JSON 对象：\n"
             "{\"overview\": str, \"events\": [{\"title\": str, \"summary\": str, \"merge_into_event_id\": str|null, "
             "\"event_kind\": \"task\"|\"decision\"|\"discussion\"|\"preference\"|\"constraint\", "
-            "\"importance\": float, \"decisions\": [str], \"entities\": [str], \"related_paths\": [str], "
+            "\"source_origin\": \"user_fact\"|\"tool_log\"|\"agent_output\", "
+            "\"importance\": float, \"decisions\": [str], \"pitfalls\": [str], \"process_steps\": [str], \"entities\": [str], \"related_paths\": [str], "
             "\"fact_claims\": [{\"subject\": str, \"predicate\": str, \"obj\": str}], "
             "\"state_updates\": [{\"action\": \"resolve\"|\"supersede\"|\"update\", \"target_event_id\": str, "
             "\"subject\": str, \"predicate\": str, \"obj\": str, \"note\": str}], \"record_ids\": [str]}]}\n"
@@ -594,6 +956,15 @@ class LLMExtractor(DayExtractor):
                 summary = str(item.get("summary") or "").strip()
                 if not title and not summary:
                     continue
+                if META_MEMORY_QUERY_RE.search(title) or any(p in summary for p in SELF_ECHO_PHRASES):
+                    continue
+                # Filter out self-referential meta-critique claims about the memory plugin itself
+                claims = [
+                    c
+                    for c in claims
+                    if not any(k in c.subject for k in ("记忆图谱", "记忆插件", "全局记忆"))
+                ]
+                entities = [str(e).strip() for e in item.get("entities", []) if _is_valid_entity_token(str(e))]
                 title = title or summary[:64]
                 kind = str(item.get("event_kind") or "task").strip().lower()
                 if kind not in {"task", "decision", "discussion", "preference", "constraint"}:
@@ -608,6 +979,12 @@ class LLMExtractor(DayExtractor):
                     idx = len(all_events) + 1
                     seed = f"{day}:{idx}:{title}:{ref_records[0].record_id}"
                     event_id = f"evt:{day}:{hashlib.sha1(seed.encode('utf-8')).hexdigest()[:10]}"
+                source_origin = classify_source_origin(ref_records, item.get("source_origin"))
+                raw_conf = float(item.get("confidence", 0.85 if source_origin == "user_fact" else 0.65))
+                if source_origin == "agent_output":
+                    raw_conf = min(raw_conf, 0.72)
+                pitfalls = [str(p) for p in item.get("pitfalls", []) if str(p).strip()][:5]
+                process_steps = [str(s) for s in item.get("process_steps", []) if str(s).strip()][:6]
                 all_events.append(
                     MemoryEvent(
                         event_id=event_id,
@@ -617,11 +994,14 @@ class LLMExtractor(DayExtractor):
                         occurred_at=occurred_at,
                         importance=max(0.0, min(1.0, float(item.get("importance", 0.75)))),
                         event_kind=kind,
+                        source_origin=source_origin,
                         source_turns=len(ref_records),
-                        confidence=float(item.get("confidence", 0.85)),
+                        confidence=round(raw_conf, 2),
                         decisions=decisions,
+                        pitfalls=pitfalls,
+                        process_steps=process_steps,
                         fact_claims=claims,
-                        entities=[str(e) for e in item.get("entities", []) if str(e).strip()],
+                        entities=entities,
                         related_paths=paths,
                         provenance=provenance,
                     )
@@ -635,7 +1015,7 @@ class LLMExtractor(DayExtractor):
             else (
                 f"{day} 共梳理 {len(events)} 件工作记录"
                 if events
-                else f"{day} 共扫描 {len(records)} 条原始会话记录，经筛选未生成工作事件（可能为轻量交互或尚未同步；如需核实请查阅源文件或工作区产物）。"
+                else f"{day} 仅包含连通性测试或元查询，无实质任务记录。"
             )
         )
         return DaySummary(
@@ -643,7 +1023,7 @@ class LLMExtractor(DayExtractor):
             overview=overview,
             events=events,
             source_files=sorted({r.source_path for r in records}),
-            record_count=len(records),
+            record_count=total_source_records if total_source_records is not None else len(records),
         )
 
     @staticmethod

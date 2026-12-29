@@ -22,11 +22,25 @@ MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 # Assistant self-echo & refusal phrases that must NEVER be re-ingested into memory (breaks feedback loop)
 MEMORY_ECHO_MARKERS = (
     "<dsh-memgraph-memory>",
+    "<dsh-memgraph-memory ",
     "dsh-memgraph 全局记忆图谱",
     "根据本机 DSH 会话历史记忆图谱",
     "根据本机记忆图谱",
     "根据本机的记忆图谱",
+    "根据本机图谱",
+    "根据记忆图谱",
     "记忆图谱记录",
+    "已被写门控自动过滤",
+    "连通性测试或元查询",
+    "没有查到实质性任务记录",
+    "memory_recall_audit",
+    "memory_graph_stats",
+    "[id=evt:",
+    "[反确认偏误约束]",
+    "参考边界] 以下为本机",
+    "### 相关历史摘录",
+    "### 用户真实记录",
+    "### 过往助手输出",
     "我没有访问你本地PC",
     "我没有访问你本地 PC",
     "无法访问你本地PC",
@@ -36,6 +50,12 @@ MEMORY_ECHO_MARKERS = (
     "No substantive task has been started",
     "connectivity/smoke-test",
 )
+
+# Read-only inspection / debug tools whose successful raw dumps are noise unless they failed
+NOISY_INSPECTION_TOOLS = {
+    "grep", "glob", "read_file", "read", "list_dir", "ls", "find", "stat", "cat",
+    "fs_read", "fs_list", "fs_search", "fs_glob", "search",
+}
 
 SCAFFOLD_HEADING_RE = re.compile(
     r"^\s*#{1,6}\s*(?:Primary Request and Intent|Key Technical Concepts|Key Context|Files and Code Sections|"
@@ -130,6 +150,10 @@ class LocalFileMemoryAdapter(RawMemoryPort):
         return self._read_text_lines(path, path.read_text(encoding="utf-8", errors="replace").splitlines())
 
     def fetch_detail(self, pointer: ProvenancePointer, context_lines: int = 3) -> str:
+        if pointer.source_path.startswith("git://"):
+            commits_str = ", ".join(pointer.record_ids[:10])
+            header = f"[Workspace Git Activity: {pointer.source_path[6:]} | commits={commits_str}]"
+            return f"{header}\n{pointer.excerpt}" if pointer.excerpt else header
         path = Path(pointer.source_path)
         if not path.exists() or not path.is_file():
             return f"[Source file not found: {pointer.source_path}]"
@@ -287,16 +311,18 @@ class LocalFileMemoryAdapter(RawMemoryPort):
                     continue
 
                 if ev_type == "tool/result":
-                    # Capture compact objective execution evidence (Observation) to prevent Grounding-vs-Reasoning collapse
+                    # Capture compact objective execution evidence while skipping noisy read-only debug dumps
                     data = obj.get("data") or {}
                     tool_name = str(data.get("name") or data.get("toolName") or "").strip()
                     if tool_name and not tool_name.startswith("memory_"):
                         is_err = bool(data.get("isError") or data.get("error"))
+                        if not is_err and tool_name.lower() in NOISY_INSPECTION_TOOLS:
+                            continue
                         raw_out = _extract_text_blocks(data.get("content") or data.get("result") or data.get("output"))
                         if not raw_out and isinstance(data.get("error"), str):
                             raw_out = data["error"]
                         snippet = re.sub(r"\s+", " ", raw_out).strip()[:260]
-                        if snippet or is_err:
+                        if (snippet and not _is_memory_echo(snippet)) or is_err:
                             status_lbl = "ERROR" if is_err else "OK"
                             obs_text = f"[Tool Observation: {tool_name} -> {status_lbl}] {snippet}".strip()
                             day, ts = self._extract_day_and_ts(obj.get("time"), fallback_day)

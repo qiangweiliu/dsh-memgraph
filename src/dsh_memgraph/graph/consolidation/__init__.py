@@ -121,6 +121,7 @@ class ConsolidationPipeline:
                 self.graph_store,
                 half_life_days=self.config.decay_half_life_days,
                 archive_weight_threshold=self.config.archive_weight_threshold,
+                search_index=self.search_index,
             )
         completed_stages.append("c_decay")
         self.observer.update_stage(

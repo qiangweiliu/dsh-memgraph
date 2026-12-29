@@ -281,9 +281,12 @@ class OnlineDeltaGraphBuilder:
                             "occurred_at": ev.occurred_at,
                             "importance": ev.importance,
                             "event_kind": ev.event_kind,
+                            "source_origin": ev.source_origin,
                             "source_turns": ev.source_turns,
                             "confidence": ev.confidence,
                             "decisions": ev.decisions,
+                            "pitfalls": ev.pitfalls,
+                            "process_steps": ev.process_steps,
                             "fact_claims": [c.to_dict() for c in ev.fact_claims],
                             "entities": ev.entities,
                             "related_paths": ev.related_paths,
@@ -296,6 +299,8 @@ class OnlineDeltaGraphBuilder:
                             ev.title,
                             ev.summary,
                             " ".join(ev.decisions),
+                            " ".join(ev.pitfalls),
+                            " ".join(ev.process_steps),
                             " ".join(ev.entities),
                             " ".join(ev.related_paths),
                         ]
@@ -308,7 +313,7 @@ class OnlineDeltaGraphBuilder:
                         {EdgeType.OCCURRED_ON, EdgeType.INVOLVES_DIR, EdgeType.BELONGS_TO, EdgeType.MENTIONS},
                     )
 
-                    # Event -> Day (GLOBAL timeline)
+                    # Event -> Day (GLOBAL timeline; tagged with source_origin for physical layer separation)
                     self.graph_store.upsert_edge(
                         TemporalGraphEdge(
                             edge_id=make_edge_id(ev.event_id, EdgeType.OCCURRED_ON, day_node_id),
@@ -319,6 +324,7 @@ class OnlineDeltaGraphBuilder:
                             weight=round(0.6 + 0.4 * ev.importance, 3),
                             valid_at=ev.occurred_at,
                             created_at=now,
+                            properties={"source_origin": ev.source_origin},
                         )
                     )
 
@@ -354,7 +360,7 @@ class OnlineDeltaGraphBuilder:
                             )
                         )
 
-                    # Event -> Entity
+                    # Event -> Entity (tagged with source_origin for asymmetric decay)
                     for ent_name in ev.entities:
                         eid = self._ensure_entity(ent_name)
                         day_touched_entities.add(eid)
@@ -365,9 +371,10 @@ class OnlineDeltaGraphBuilder:
                                 target_id=eid,
                                 edge_type=EdgeType.MENTIONS,
                                 scope=ev_scope,
-                                weight=0.75,
+                                weight=0.75 if ev.source_origin == "user_fact" else (0.60 if ev.source_origin == "tool_log" else 0.45),
                                 valid_at=ev.occurred_at,
                                 created_at=now,
+                                properties={"source_origin": ev.source_origin},
                             )
                         )
 

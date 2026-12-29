@@ -150,6 +150,12 @@ class LocalHTTPDaemon:
                         self._send_json(HTTPStatus.OK, {"projects": plugin.list_projects()})
                     elif parsed.path == "/preferences":
                         self._send_json(HTTPStatus.OK, {"preferences": plugin.list_preferences()})
+                    elif parsed.path == "/recall-audit":
+                        limit = int(qs.get("limit", ["30"])[0])
+                        self._send_json(HTTPStatus.OK, {"audit": plugin.list_recall_audit(limit=limit)})
+                    elif parsed.path == "/bundle/export":
+                        out_path = qs.get("out", [None])[0]
+                        self._send_json(HTTPStatus.OK, plugin.export_portable_bundle(output_path=out_path))
                     elif parsed.path == "/status":
                         self._send_json(HTTPStatus.OK, plugin.get_execution_status(session_id=session_id))
                     elif parsed.path == "/traces":
@@ -287,6 +293,80 @@ class LocalHTTPDaemon:
                     elif parsed.path == "/watch-roots/register":
                         res = plugin.register_watch_root(str(body.get("path") or ""))
                         self._send_json(HTTPStatus.OK, res)
+                    elif parsed.path == "/bundle/import":
+                        if "bundle" in body and isinstance(body["bundle"], dict):
+                            res = plugin.import_portable_bundle(body["bundle"])
+                        elif body.get("path"):
+                            res = plugin.import_portable_bundle(str(body["path"]))
+                        else:
+                            raise ValueError("Provide either 'path' or 'bundle' JSON object")
+                        self._send_json(HTTPStatus.OK, res)
+                    elif parsed.path == "/push-context":
+                        res = plugin.query(
+                            query=str(body["query"]),
+                            session_id=session_id,
+                            request_id=request_id,
+                            cancel_token=token,
+                            cwd=body.get("cwd"),
+                            active_project=body.get("active_project"),
+                            as_of=body.get("as_of"),
+                            include_invalidated=bool(body.get("include_invalidated", False)),
+                            hydrate=bool(body.get("hydrate", False)),
+                            top_k=int(body.get("top_k", 8)),
+                            force_strategy=body.get("force_strategy"),
+                            step_delay_ms=step_delay_ms,
+                        )
+                        all_days = plugin.list_days()
+                        substantive_days = [d for d in all_days if d.events]
+                        empty_filtered_days = [d.day for d in all_days if not d.events and d.record_count > 0]
+                        days_overview = [
+                            {
+                                "day": d.day,
+                                "event_count": len(d.events),
+                                "overview": d.overview[:140],
+                            }
+                            for d in substantive_days[:24]
+                        ]
+                        day_events: list[dict[str, Any]] = []
+                        for d in substantive_days[:24]:
+                            for ev in sorted(d.events, key=lambda x: x.occurred_at):
+                                day_events.append(
+                                    {
+                                        "event_id": ev.event_id,
+                                        "day": ev.day,
+                                        "occurred_at": ev.occurred_at,
+                                        "event_kind": ev.event_kind,
+                                        "source_origin": ev.source_origin,
+                                        "title": ev.title,
+                                        "summary": ev.summary[:180],
+                                        "pitfalls": ev.pitfalls[:2],
+                                        "process_steps": ev.process_steps[:2],
+                                        "related_paths": ev.related_paths[:2],
+                                    }
+                                )
+                                if len(day_events) >= 32:
+                                    break
+                            if len(day_events) >= 32:
+                                break
+                        coverage = {
+                            "total_events": sum(len(d.events) for d in substantive_days),
+                            "indexed_days": len(substantive_days),
+                            "earliest_day": substantive_days[-1].day if substantive_days else None,
+                            "latest_day": substantive_days[0].day if substantive_days else None,
+                            "empty_days_filtered": empty_filtered_days[:12],
+                            "recent_recalls_count": len(plugin.list_recall_audit(limit=20)),
+                        }
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "query_result": res.to_dict(),
+                                "days_overview": days_overview,
+                                "day_events": day_events,
+                                "projects": plugin.list_projects()[:12],
+                                "preferences": plugin.list_preferences()[:12],
+                                "coverage": coverage,
+                            },
+                        )
                     elif parsed.path == "/query":
                         res = plugin.query(
                             query=str(body["query"]),
