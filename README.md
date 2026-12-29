@@ -23,7 +23,28 @@
 
 ---
 
-## 快速开始
+## 离线安装（GitHub Release 一键安装）
+
+从 GitHub Releases 下载 **`dsh-memgraph-vX.Y.Z-offline.zip`**（Windows）或 **`dsh-memgraph-vX.Y.Z-offline.tar.gz`**（Linux/macOS），无需连接 PyPI 或 npm：
+
+```powershell
+# Windows PowerShell（解压到固定目录如 D:\dsh-memgraph 后进入该目录）
+Set-ExecutionPolicy -Scope Process Bypass
+.\scripts\install-offline.ps1
+# 完成后重启 DeepSeek Harness Desktop 即可生效
+```
+
+```bash
+# Linux / macOS
+tar -xzf dsh-memgraph-v0.2.0-offline.tar.gz
+cd dsh-memgraph-v0.2.0
+chmod +x ./scripts/install-offline.sh
+./scripts/install-offline.sh
+```
+
+> 离线包已内置纯 Python 标准库源码、`dsh_memgraph-*.whl`、`@dsh-memgraph/dsh-sidebar-ui` 插件与自动 `PYTHONPATH` 便携运行支持；Python 3.14+ 可零依赖原生读取 DSH `.zstd` 会话文件。
+
+## 快速开始（开发者源码模式）
 
 ```bash
 cd dsh-memgraph

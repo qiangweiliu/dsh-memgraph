@@ -1125,8 +1125,12 @@ export function apply(ctx, config = {}) {
         }
         args.push('serve', '--host', host, '--port', String(port));
 
+        const bundledSrc = join(PLUGIN_ROOT, 'src');
+        const pyPathSep = process.platform === 'win32' ? ';' : ':';
+        const existingPyPath = process.env.PYTHONPATH ? `${pyPathSep}${process.env.PYTHONPATH}` : '';
         const childEnv = {
           ...process.env,
+          PYTHONPATH: existsSync(bundledSrc) ? `${bundledSrc}${existingPyPath}` : (process.env.PYTHONPATH || ''),
           DSH_MEMGRAPH_DEFAULT_DATA_DIR: DEFAULT_PLUGIN_DATA_DIR,
           DSH_MEMGRAPH_LOCAL_EMBEDDING: '1',
           DSH_MEMGRAPH_GIT_ACTIVITY: '1',
