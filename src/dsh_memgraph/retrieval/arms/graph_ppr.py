@@ -107,6 +107,7 @@ class GraphPPRArm:
         day_set = set(detected_days)
 
         # Build personalization seed vector; under strict day_set, restrict seeds to target days
+        # while preserving query-relevance discrimination (0.25 floor + 0.75 * match).
         seeds: dict[str, float] = {}
         for nid, node in nodes.items():
             if day_set:
@@ -114,8 +115,8 @@ class GraphPPRArm:
                     continue
                 if node.node_type == NodeType.DAY and int(node.properties.get("event_count", 0)) == 0:
                     continue
-                score = max(0.95, self._seed_match(query, q_tokens, node))
-                seeds[nid] = score
+                match_score = min(1.0, self._seed_match(query, q_tokens, node))
+                seeds[nid] = 0.25 + 0.75 * match_score
                 continue
             score = self._seed_match(query, q_tokens, node)
             if score > 0.05:
@@ -124,14 +125,41 @@ class GraphPPRArm:
         if not seeds:
             return []
 
+        # Scale safety bound: on very large graphs (>4000 nodes), restrict PPR to a 2-hop
+        # neighborhood around the strongest seeds so latency and memory remain bounded.
+        max_ppr_nodes = 4000
+        active_nodes: set[str] | None = None
+        if len(nodes) > max_ppr_nodes:
+            top_seed_ids = [
+                nid for nid, _ in sorted(seeds.items(), key=lambda kv: (-kv[1], kv[0]))[:64]
+            ]
+            active_nodes = set(top_seed_ids)
+            frontier = set(top_seed_ids)
+            for _ in range(2):
+                next_frontier: set[str] = set()
+                for e in edges:
+                    if e.source_id in frontier and e.target_id in nodes and e.target_id not in active_nodes:
+                        next_frontier.add(e.target_id)
+                    elif e.target_id in frontier and e.source_id in nodes and e.source_id not in active_nodes:
+                        next_frontier.add(e.source_id)
+                    if len(active_nodes) + len(next_frontier) >= max_ppr_nodes:
+                        break
+                active_nodes.update(next_frontier)
+                frontier = next_frontier
+                if not frontier or len(active_nodes) >= max_ppr_nodes:
+                    break
+            seeds = {nid: val for nid, val in seeds.items() if nid in active_nodes}
+
         seed_total = sum(seeds.values())
         personalization = {nid: val / seed_total for nid, val in seeds.items()}
 
-        # Build weighted transition map
+        # Build weighted transition map (bounded to active_nodes when pruned)
         adj: dict[str, list[tuple[str, float]]] = defaultdict(list)
         out_weight: dict[str, float] = defaultdict(float)
         for e in edges:
             if e.source_id in nodes and e.target_id in nodes:
+                if active_nodes is not None and (e.source_id not in active_nodes or e.target_id not in active_nodes):
+                    continue
                 w = max(0.05, e.weight)
                 adj[e.source_id].append((e.target_id, w))
                 adj[e.target_id].append((e.source_id, w))

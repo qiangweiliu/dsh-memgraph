@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
+
+logger = logging.getLogger("dsh_memgraph.sqlite")
+
+SCHEMA_VERSION = 2
 
 
 def utc_now_iso() -> str:
@@ -36,6 +41,12 @@ class SQLiteBundle:
         self.conn.execute("PRAGMA foreign_keys = ON;")
         self.fts5_enabled = False
         self._init_schema()
+
+    @contextmanager
+    def read_connection(self) -> Iterator[sqlite3.Connection]:
+        """Acquire RLock around read operations sharing the single SQLite connection."""
+        with self.lock:
+            yield self.conn
 
     @contextmanager
     def write_transaction(self) -> Iterator[sqlite3.Connection]:
@@ -111,19 +122,43 @@ class SQLiteBundle:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_events_day ON memory_events(day);")
-            # Forward-compatible schema evolution for event quality & transparency metadata
-            for col_ddl in (
-                "ALTER TABLE memory_events ADD COLUMN event_kind TEXT NOT NULL DEFAULT 'task'",
-                "ALTER TABLE memory_events ADD COLUMN source_origin TEXT NOT NULL DEFAULT 'user_fact'",
-                "ALTER TABLE memory_events ADD COLUMN source_turns INTEGER NOT NULL DEFAULT 1",
-                "ALTER TABLE memory_events ADD COLUMN confidence REAL NOT NULL DEFAULT 0.8",
-                "ALTER TABLE memory_events ADD COLUMN pitfalls_json TEXT NOT NULL DEFAULT '[]'",
-                "ALTER TABLE memory_events ADD COLUMN process_steps_json TEXT NOT NULL DEFAULT '[]'",
-            ):
-                try:
-                    conn.execute(col_ddl)
-                except sqlite3.OperationalError:
-                    pass
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    description TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                );
+                """
+            )
+            applied = {
+                int(r["version"])
+                for r in conn.execute("SELECT version FROM schema_migrations").fetchall()
+            }
+            if 1 not in applied:
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
+                    (1, "base hexagonal bi-temporal schema", utc_now_iso()),
+                )
+            if 2 not in applied:
+                existing_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(memory_events)").fetchall()
+                }
+                for col_name, col_ddl in (
+                    ("event_kind", "ALTER TABLE memory_events ADD COLUMN event_kind TEXT NOT NULL DEFAULT 'task'"),
+                    ("source_origin", "ALTER TABLE memory_events ADD COLUMN source_origin TEXT NOT NULL DEFAULT 'user_fact'"),
+                    ("source_turns", "ALTER TABLE memory_events ADD COLUMN source_turns INTEGER NOT NULL DEFAULT 1"),
+                    ("confidence", "ALTER TABLE memory_events ADD COLUMN confidence REAL NOT NULL DEFAULT 0.8"),
+                    ("pitfalls_json", "ALTER TABLE memory_events ADD COLUMN pitfalls_json TEXT NOT NULL DEFAULT '[]'"),
+                    ("process_steps_json", "ALTER TABLE memory_events ADD COLUMN process_steps_json TEXT NOT NULL DEFAULT '[]'"),
+                ):
+                    if col_name not in existing_cols:
+                        conn.execute(col_ddl)
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
+                    (2, "event quality, source_origin, pitfalls and process_steps columns", utc_now_iso()),
+                )
             # Physically isolated recall audit log (tracks what the user reviewed without polluting memory_events)
             conn.execute(
                 """

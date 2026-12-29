@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import defaultdict
 from datetime import date, datetime, timezone
 
 from dsh_memgraph.domain.models import EdgeType, GraphNode, NodeType
@@ -37,28 +38,42 @@ def apply_edge_decay_and_archive(
         if n.node_type == NodeType.EVENT and str(n.properties.get("source_origin") or "") == "agent_output"
     ]
     # Keep newest copy when two agent_output events carry essentially identical text across days
+    # Use an inverted token index prefilter so dedup scales ~O(n) instead of O(n^2)
     agent_events.sort(key=lambda n: (n.day or "", n.node_id), reverse=True)
     kept_signatures: list[set[str]] = []
+    token_index: dict[str, list[int]] = defaultdict(list)
     surviving_agent_events: list[GraphNode] = []
+    redundant_ids: list[str] = []
 
     for node in agent_events:
         sig = _similarity_tokens(f"{node.label} {node.summary_text}")
         is_redundant = False
         if len(sig) >= 3:
-            for prev_sig in kept_signatures:
-                if _jaccard(sig, prev_sig) >= 0.78:
+            candidate_idxs: set[int] = set()
+            for tok in sig:
+                candidate_idxs.update(token_index.get(tok, ()))
+            for idx in candidate_idxs:
+                if _jaccard(sig, kept_signatures[idx]) >= 0.78:
                     is_redundant = True
                     break
         if is_redundant:
-            graph_store.delete_node(node.node_id)
-            if search_index is not None:
-                search_index.delete_document(node.node_id)
+            redundant_ids.append(node.node_id)
             nodes_by_id.pop(node.node_id, None)
             archived_count += 1
             continue
         if sig:
+            new_idx = len(kept_signatures)
             kept_signatures.append(sig)
+            for tok in sig:
+                token_index[tok].append(new_idx)
         surviving_agent_events.append(node)
+
+    if redundant_ids:
+        with graph_store.atomic():
+            for rid in redundant_ids:
+                graph_store.delete_node(rid)
+                if search_index is not None:
+                    search_index.delete_document(rid)
 
     agent_half_life = max(half_life_days / 3.0, 5.0)
     for node in surviving_agent_events:

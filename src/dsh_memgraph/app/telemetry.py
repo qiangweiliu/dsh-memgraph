@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 import time
 import uuid
+
+_logger = logging.getLogger("dsh_memgraph.telemetry")
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any
@@ -493,8 +496,8 @@ class TokenUsageStore:
                 if isinstance(raw.get("recent"), list):
                     self._recent = raw["recent"][:30]
                 self._updated_at = raw.get("updated_at")
-        except Exception:
-            pass
+        except Exception as exc:
+            _logger.warning("Failed to load token_usage.json (%s): %s", self._path, exc)
 
     def _save_locked(self) -> None:
         if self._path is None:
@@ -507,8 +510,8 @@ class TokenUsageStore:
                 encoding="utf-8",
             )
             self._os.replace(tmp, self._path)
-        except Exception:
-            pass
+        except Exception as exc:
+            _logger.warning("Failed to save token_usage.json (%s): %s", self._path, exc)
 
     def _snapshot_locked(self) -> dict[str, Any]:
         totals = {

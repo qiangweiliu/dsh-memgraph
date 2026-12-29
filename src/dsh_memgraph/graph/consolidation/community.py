@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+
+logger = logging.getLogger("dsh_memgraph.community")
 
 from dsh_memgraph.domain.models import (
     CommunitySummary,
@@ -72,14 +75,8 @@ def rebuild_communities(
     for nid, lbl in labels.items():
         clusters[lbl].append(nodes[nid])
 
-    # Clean old community nodes & persisted community rows before writing refreshed summaries
-    old_comm_ids = {n.node_id for n in graph_store.list_nodes(node_type=NodeType.COMMUNITY)}
-    old_comm_ids.update(c.community_id for c in graph_store.list_communities())
-    for old_id in old_comm_ids:
-        graph_store.delete_node(old_id)
-        search_index.delete_document(old_id)
-
-    created = 0
+    # Pre-compute community summaries and optional embeddings OUTSIDE the SQLite write transaction
+    prepared: list[tuple[CommunitySummary, GraphNode, list[GraphNode], list[str], list[str], list[float] | None]] = []
     for members in clusters.values():
         events = [m for m in members if m.node_type == NodeType.EVENT]
         if len(members) < min_community_size or not events:
@@ -104,8 +101,6 @@ def rebuild_communities(
             project_ids=project_ids,
             updated_at=now,
         )
-        graph_store.save_community(comm)
-
         comm_node = GraphNode(
             node_id=comm_id,
             node_type=NodeType.COMMUNITY,
@@ -118,41 +113,53 @@ def rebuild_communities(
                 "project_ids": project_ids,
             },
         )
-        graph_store.upsert_node(comm_node)
-
         vec: list[float] | None = None
         if embedding_port is not None and embedding_port.is_available():
             try:
                 vecs = embedding_port.embed([f"{title}\n{summary}"])
                 if vecs:
                     vec = vecs[0]
-            except Exception:
+            except Exception as exc:
+                logger.warning("Community embedding skipped for %s: %s", comm_id, exc)
                 vec = None
-        search_index.upsert_document(
-            node_id=comm_id,
-            node_type=NodeType.COMMUNITY.value,
-            scope=RelationScope.GLOBAL.value,
-            project_id=None,
-            day=None,
-            title=title,
-            body=f"{summary} {' '.join(entity_names)} {' '.join(event_titles)}",
-            embedding=vec,
-        )
+        prepared.append((comm, comm_node, members, entity_names, event_titles, vec))
 
-        for m in members:
-            graph_store.upsert_edge(
-                TemporalGraphEdge(
-                    edge_id=make_edge_id(m.node_id, EdgeType.IN_COMMUNITY, comm_id),
-                    source_id=m.node_id,
-                    target_id=comm_id,
-                    edge_type=EdgeType.IN_COMMUNITY,
-                    scope=RelationScope.GLOBAL,
-                    weight=0.7,
-                    valid_at=now,
-                    created_at=now,
-                )
+    # Atomically clean old communities and persist refreshed communities + nodes + search docs + edges
+    old_comm_ids = {n.node_id for n in graph_store.list_nodes(node_type=NodeType.COMMUNITY)}
+    old_comm_ids.update(c.community_id for c in graph_store.list_communities())
+    created = 0
+    with graph_store.atomic():
+        for old_id in old_comm_ids:
+            graph_store.delete_node(old_id)
+            search_index.delete_document(old_id)
+
+        for comm, comm_node, members, entity_names, event_titles, vec in prepared:
+            graph_store.save_community(comm)
+            graph_store.upsert_node(comm_node)
+            search_index.upsert_document(
+                node_id=comm.community_id,
+                node_type=NodeType.COMMUNITY.value,
+                scope=RelationScope.GLOBAL.value,
+                project_id=None,
+                day=None,
+                title=comm.title,
+                body=f"{comm.summary} {' '.join(entity_names)} {' '.join(event_titles)}",
+                embedding=vec,
             )
-        created += 1
+            for m in members:
+                graph_store.upsert_edge(
+                    TemporalGraphEdge(
+                        edge_id=make_edge_id(m.node_id, EdgeType.IN_COMMUNITY, comm.community_id),
+                        source_id=m.node_id,
+                        target_id=comm.community_id,
+                        edge_type=EdgeType.IN_COMMUNITY,
+                        scope=RelationScope.GLOBAL,
+                        weight=0.7,
+                        valid_at=now,
+                        created_at=now,
+                    )
+                )
+            created += 1
 
     return created
 
@@ -175,8 +182,8 @@ def _summarize_community(
                 return None
             if res.get("title") and res.get("summary"):
                 return str(res["title"]), str(res["summary"])
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Community LLM summarization failed, falling back to heuristic: %s", exc)
     topic = " / ".join(entity_names[:3]) if entity_names else "综合主题"
     title = f"主题社区: {topic}"
     summary = f"聚合 {len(event_titles)} 项关联事件（核心关键词：{', '.join(entity_names[:5]) or '无'}）：" + "；".join(event_titles[:3])

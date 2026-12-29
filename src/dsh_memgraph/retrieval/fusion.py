@@ -54,16 +54,19 @@ class RRFFusionEngine:
 
         today = date.today()
         day_set = set(detected_days)
-        all_nodes: dict[str, GraphNode] = {n.node_id: n for n in self.graph_store.list_nodes()}
-        edges = self.graph_store.list_edges(only_valid=only_valid, as_of=as_of)
-        adj: dict[str, list[tuple[str, TemporalGraphEdge]]] = defaultdict(list)
-        for e in edges:
-            adj[e.source_id].append((e.target_id, e))
-            adj[e.target_id].append((e.source_id, e))
+        # Bound candidate hydration to O(top_k) point lookups instead of scanning the full graph
+        max_candidates = max(top_k * 4, 64)
+        top_candidates = sorted(rrf_scores.items(), key=lambda kv: (-kv[1], kv[0]))[:max_candidates]
+        node_cache: dict[str, GraphNode | None] = {}
+
+        def _get_node(node_id: str) -> GraphNode | None:
+            if node_id not in node_cache:
+                node_cache[node_id] = self.graph_store.get_node(node_id)
+            return node_cache[node_id]
 
         ranked: list[RetrievalHit] = []
-        for nid, base_rrf in rrf_scores.items():
-            node = all_nodes.get(nid)
+        for nid, base_rrf in top_candidates:
+            node = _get_node(nid)
             if node is None:
                 continue
             if node.node_type == NodeType.WORKSPACE:
@@ -116,8 +119,10 @@ class RRFFusionEngine:
             final_score = base_rrf * type_prior * source_prior * (0.75 + 0.25 * importance) * decay * day_boost
 
             related_nodes = []
-            for nb_id, edge in adj.get(nid, [])[:10]:
-                nb = all_nodes.get(nb_id)
+            incident_edges = self.graph_store.list_edges(node_id=nid, only_valid=only_valid, as_of=as_of)
+            for edge in incident_edges[:10]:
+                nb_id = edge.target_id if edge.source_id == nid else edge.source_id
+                nb = _get_node(nb_id)
                 if nb is None:
                     continue
                 item = {
