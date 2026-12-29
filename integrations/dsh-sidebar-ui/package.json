@@ -1,6 +1,6 @@
 {
   "name": "@dsh-memgraph/dsh-sidebar-ui",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "DeepSeek Harness (dsh) global memory knowledge-graph plugin: native memory tools + real-time execution flow sidebar UI",
   "type": "module",
   "main": "./lib/index.js",

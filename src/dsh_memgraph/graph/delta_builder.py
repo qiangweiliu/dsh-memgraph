@@ -96,6 +96,7 @@ class OnlineDeltaGraphBuilder:
 
             summary_by_id = {d.dir_id: d.project_summary for d in delta.upserted if d.project_summary}
             files_by_id = {d.dir_id: d.sample_files for d in delta.upserted if d.sample_files}
+            briefs_by_id = {d.dir_id: d.file_briefs for d in delta.upserted if d.file_briefs}
             target_dirs = all_dirs if delta.full_sync else delta.upserted
             seen_ws: set[str] = set()
 
@@ -115,6 +116,8 @@ class OnlineDeltaGraphBuilder:
 
                 dir_summary = entry.project_summary or summary_by_id.get(entry.dir_id, "")
                 sample_files = entry.sample_files or files_by_id.get(entry.dir_id, [])
+                file_briefs = entry.file_briefs or briefs_by_id.get(entry.dir_id, {})
+                brief_index_text = " ".join(f"{k} {v}" for k, v in list(file_briefs.items())[:10])
 
                 if entry.is_project:
                     pid = project_node_id(entry.dir_id)
@@ -131,12 +134,13 @@ class OnlineDeltaGraphBuilder:
                             "markers": entry.project_markers,
                             "summary": dir_summary,
                             "sample_files": sample_files,
+                            "file_briefs": file_briefs,
                         },
                     )
                     self.graph_store.upsert_node(proj_node)
                     self._index_node(
                         proj_node,
-                        body=f"project {entry.name} {entry.path} {dir_summary} {' '.join(entry.project_markers)} {' '.join(sample_files)}",
+                        body=f"project {entry.name} {entry.path} {dir_summary} {' '.join(entry.project_markers)} {' '.join(sample_files)} {brief_index_text}",
                     )
                     self.graph_store.upsert_edge(
                         TemporalGraphEdge(
@@ -169,13 +173,14 @@ class OnlineDeltaGraphBuilder:
                         "content_fingerprint": entry.content_fingerprint,
                         "summary": dir_summary,
                         "sample_files": sample_files,
+                        "file_briefs": file_briefs,
                         "depth": entry.depth,
                     },
                 )
                 self.graph_store.upsert_node(dir_node)
                 self._index_node(
                     dir_node,
-                    body=f"directory {entry.name} {entry.role_tag} {entry.path} {dir_summary} {' '.join(sample_files)}",
+                    body=f"directory {entry.name} {entry.role_tag} {entry.path} {dir_summary} {' '.join(sample_files)} {brief_index_text}",
                 )
 
                 # Refresh structural parent/project edges for this directory

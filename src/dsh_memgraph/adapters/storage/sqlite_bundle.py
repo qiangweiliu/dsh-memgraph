@@ -153,6 +153,7 @@ class SQLiteBundle:
                     project_markers_json TEXT NOT NULL,
                     project_summary TEXT NOT NULL DEFAULT '',
                     sample_files_json TEXT NOT NULL DEFAULT '[]',
+                    file_briefs_json TEXT NOT NULL DEFAULT '{}',
                     role_tag TEXT NOT NULL DEFAULT '',
                     dir_mtime_ns INTEGER NOT NULL DEFAULT 0,
                     content_fingerprint TEXT NOT NULL DEFAULT '',
@@ -166,6 +167,7 @@ class SQLiteBundle:
             for dir_col_ddl in (
                 "ALTER TABLE directories ADD COLUMN project_summary TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE directories ADD COLUMN sample_files_json TEXT NOT NULL DEFAULT '[]'",
+                "ALTER TABLE directories ADD COLUMN file_briefs_json TEXT NOT NULL DEFAULT '{}'",
                 "ALTER TABLE directories ADD COLUMN role_tag TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE directories ADD COLUMN dir_mtime_ns INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE directories ADD COLUMN content_fingerprint TEXT NOT NULL DEFAULT ''",

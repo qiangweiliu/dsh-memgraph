@@ -186,14 +186,16 @@ class TestL0AndL1Ingestion(unittest.TestCase):
                 self.assertIn("read-dsh-session.mjs", root_entry["sample_files"])
                 self.assertIn("probe-auth.mjs", root_entry["sample_files"])
 
-                # Cold-start coverage summary emits explicit non-empty warning
+                # Cold-start WITH verified workspace inventory emits non-contradictory coverage_note (not glob/read warning)
                 cov = plugin.get_coverage_summary()
                 self.assertTrue(cov["is_cold_start"])
+                self.assertTrue(cov["has_workspace_inventory"])
                 self.assertEqual(cov["total_events"], 0)
                 self.assertEqual(cov["projects_count"], 1)
                 self.assertGreaterEqual(cov["workspace_files_detected"], 4)
-                self.assertTrue(cov["coverage_warning"])
-                self.assertIn("workspace_directories", cov["coverage_warning"])
+                self.assertIsNone(cov["coverage_warning"])
+                self.assertTrue(cov["coverage_note"])
+                self.assertIn("workspace_directories", cov["coverage_note"])
 
 
 if __name__ == "__main__":

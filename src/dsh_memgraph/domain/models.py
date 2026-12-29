@@ -264,6 +264,7 @@ class DirectoryNode:
     project_markers: list[str] = field(default_factory=list)
     project_summary: str = ""
     sample_files: list[str] = field(default_factory=list)
+    file_briefs: dict[str, str] = field(default_factory=dict)
     role_tag: str = ""
     dir_mtime_ns: int = 0
     content_fingerprint: str = ""

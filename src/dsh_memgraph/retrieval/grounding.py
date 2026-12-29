@@ -13,9 +13,15 @@ from dsh_memgraph.domain.ports import GraphScopePort, GraphStorePort
 EXPLICIT_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 ZH_FULL_YMD_RE = re.compile(r"(20\d{2})年(1[0-2]|0?[1-9])月(3[01]|[12]\d|0?[1-9])[日号]?")
 ZH_MONTH_DAY_RE = re.compile(r"(?<!\d)(1[0-2]|0?[1-9])月(3[01]|[12]\d|0?[1-9])[日号]?")
-# Guard against false positives like "第1-3步", "3-5行", "v1-2", "1-2个"
+# Strip UUIDs / session IDs / hex hashes before loose numeric date regexes
+# so e.g. "session-5e4f1851-b1d4-4115-9ec2-1fab85923fcc" never extracts "2-1" -> "2026-02-01"
+UUID_OR_HEX_ID_RE = re.compile(
+    r"(?<![a-zA-Z0-9])(?:session-|run[:\-]|evt[:\-]|dir[:\-]|proj[:\-]|edge[:\-])?[0-9a-f]{4,}(?:-[0-9a-f]{3,})+(?![a-zA-Z0-9])",
+    re.IGNORECASE,
+)
+# Guard against false positives like "第1-3步", "3-5行", "v1-2", "1-2个", or hex fragments "c2-1f"
 SHORT_MD_RE = re.compile(
-    r"(?<![第vV\d-])(?<!版本)(?<!章节)(1[0-2]|0?[1-9])-(3[01]|[12]\d|0?[1-9])(?![-\d步行列章条个次页版本])"
+    r"(?<![a-zA-Z0-9第vV-])(?<!版本)(?<!章节)(1[0-2]|0?[1-9])-(3[01]|[12]\d|0?[1-9])(?![a-zA-Z0-9-步行列章条个次页版本])"
 )
 RECENT_DAYS_RE = re.compile(r"(?:最近|近|past\s+|last\s+)(\d{1,2})\s*(?:天|日|days?)", re.IGNORECASE)
 ZH_YEAR_MONTH_RE = re.compile(r"(20\d{2})年(1[0-2]|0?[1-9])月份?")
@@ -85,7 +91,7 @@ def extract_target_days(query: str, reference_day: date | None = None) -> list[s
         except ValueError:
             pass
 
-    stripped_ymd = ZH_FULL_YMD_RE.sub(" ", EXPLICIT_DATE_RE.sub(" ", query))
+    stripped_ymd = UUID_OR_HEX_ID_RE.sub(" ", ZH_FULL_YMD_RE.sub(" ", EXPLICIT_DATE_RE.sub(" ", query)))
     for m_str, d_str in ZH_MONTH_DAY_RE.findall(stripped_ymd):
         _add(_resolve_month_day(int(m_str), int(d_str), ref))
 

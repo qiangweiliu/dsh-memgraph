@@ -25,11 +25,11 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
                 INSERT INTO directories (
                     dir_id, path, name, parent_path, root_path,
                     is_project, project_root, project_markers_json,
-                    project_summary, sample_files_json,
+                    project_summary, sample_files_json, file_briefs_json,
                     role_tag, dir_mtime_ns, content_fingerprint,
                     depth, inode, exists_flag, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(dir_id) DO UPDATE SET
                     path = excluded.path,
                     name = excluded.name,
@@ -40,6 +40,7 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
                     project_markers_json = excluded.project_markers_json,
                     project_summary = excluded.project_summary,
                     sample_files_json = excluded.sample_files_json,
+                    file_briefs_json = excluded.file_briefs_json,
                     role_tag = excluded.role_tag,
                     dir_mtime_ns = excluded.dir_mtime_ns,
                     content_fingerprint = excluded.content_fingerprint,
@@ -59,6 +60,7 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
                     json.dumps(node.project_markers, ensure_ascii=False),
                     node.project_summary or "",
                     json.dumps(node.sample_files or [], ensure_ascii=False),
+                    json.dumps(node.file_briefs or {}, ensure_ascii=False),
                     node.role_tag or "",
                     int(node.dir_mtime_ns or 0),
                     node.content_fingerprint or "",
@@ -152,6 +154,12 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
             sample_files = [str(x) for x in json.loads(raw_samples or "[]")]
         except Exception:
             sample_files = []
+        raw_briefs = row["file_briefs_json"] if "file_briefs_json" in keys else "{}"
+        try:
+            parsed_briefs = json.loads(raw_briefs or "{}")
+            file_briefs = {str(k): str(v) for k, v in parsed_briefs.items()} if isinstance(parsed_briefs, dict) else {}
+        except Exception:
+            file_briefs = {}
         return DirectoryNode(
             dir_id=row["dir_id"],
             path=row["path"],
@@ -163,6 +171,7 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
             project_markers=json.loads(row["project_markers_json"]),
             project_summary=str(row["project_summary"] or "") if "project_summary" in keys else "",
             sample_files=sample_files,
+            file_briefs=file_briefs,
             role_tag=str(row["role_tag"] or "") if "role_tag" in keys else "",
             dir_mtime_ns=int(row["dir_mtime_ns"] or 0) if "dir_mtime_ns" in keys else 0,
             content_fingerprint=str(row["content_fingerprint"] or "") if "content_fingerprint" in keys else "",

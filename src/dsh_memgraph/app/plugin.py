@@ -228,6 +228,7 @@ class DshMemGraphPlugin:
                     "summary": str(p.properties.get("summary") or ""),
                     "markers": list(p.properties.get("markers") or []),
                     "sample_files": list(p.properties.get("sample_files") or [])[:12],
+                    "file_briefs": dict(p.properties.get("file_briefs") or {}),
                     "event_count": len(matched_events),
                     "recent_events": matched_events[:8],
                 }
@@ -375,6 +376,7 @@ class DshMemGraphPlugin:
             name_low = d.name.lower()
             path_low = d.path.replace("\\", "/").lower()
             summary_low = (d.project_summary or "").lower()
+            briefs_text_low = " ".join(f"{k} {v}" for k, v in (d.file_briefs or {}).items()).lower()
             role_low = (d.role_tag or "").lower()
             files_low = [(f, f.lower()) for f in d.sample_files]
 
@@ -397,6 +399,9 @@ class DshMemGraphPlugin:
                 if q_low in summary_low:
                     score += 3.5
                     reasons.append("README/摘要匹配")
+                elif q_low in briefs_text_low:
+                    score += 3.5
+                    reasons.append("文件头摘要匹配")
 
                 if q_low in role_low and role_low:
                     score += 2.0
@@ -404,7 +409,7 @@ class DshMemGraphPlugin:
 
                 tok_name_hits = sum(1 for t in tokens if t in name_low)
                 tok_file_hits = [orig for orig, fl in files_low if any(t in fl for t in tokens)]
-                tok_sum_hits = sum(1 for t in tokens if t in summary_low)
+                tok_sum_hits = sum(1 for t in tokens if t in summary_low or t in briefs_text_low)
                 if tok_name_hits:
                     score += min(4.0, tok_name_hits * 1.6)
                     if not any("目录名" in r for r in reasons):
@@ -444,6 +449,7 @@ class DshMemGraphPlugin:
                         "role_tag": d.role_tag or ("project-root" if d.is_project else "directory"),
                         "summary": d.project_summary,
                         "sample_files": list(d.sample_files[:10]),
+                        "file_briefs": dict(d.file_briefs or {}),
                         "matched_reasons": reasons[:4],
                         "related_events": rel_evs,
                         "dir_mtime_ns": d.dir_mtime_ns,
@@ -597,6 +603,7 @@ class DshMemGraphPlugin:
                     "depth": d.depth,
                     "summary": d.project_summary,
                     "sample_files": list(d.sample_files[:14]),
+                    "file_briefs": dict(d.file_briefs or {}),
                 }
             )
         # Prioritize non-project workspace roots / shallow directories with notable loose files first
@@ -613,18 +620,21 @@ class DshMemGraphPlugin:
         projects_count = sum(1 for d in dirs if d.is_project)
         workspace_files_detected = sum(len(d.sample_files) for d in dirs)
         is_cold_start = total_events == 0
+        has_workspace_inventory = bool(projects_count > 0 or workspace_files_detected > 0)
 
         coverage_warning: str | None = None
+        coverage_note: str | None = None
         if is_cold_start:
-            if projects_count > 0 or workspace_files_detected > 0:
-                coverage_warning = (
-                    "当前会话记忆图谱尚无已沉淀的实质会话事件（仅索引了已同步的历史会话，测试/元查询已被过滤），"
-                    "但目录层已在工作区检测到本地项目或活跃文件。"
-                    "请基于 workspace_directories / projects 信息作答，必要时使用 glob/read 补充核查，切勿仅因会话事件为 0 而断定本机无开发记录。"
+            if has_workspace_inventory:
+                coverage_note = (
+                    "当前会话记忆图谱尚无已沉淀的实质会话事件（仅含测试/元查询的日期已被写门控过滤），"
+                    "但目录层已实时核验并完整列出工作区项目与核心文件摘要。"
+                    "回答宏观盘点问题时可直接基于 projects 与 workspace_directories 汇总作答，无需重复 glob/read；"
+                    "仅当用户明确追问某文件的源码细节时再按需读取。"
                 )
             else:
                 coverage_warning = (
-                    "当前记忆图谱尚无已沉淀的实质会话事件（可能为冷启动或尚未监听对应工作目录）。"
+                    "当前记忆图谱尚无已沉淀的实质会话事件且未检测到工作区文件（可能为冷启动或尚未监听对应工作目录）。"
                     "图谱为空不代表本机无任何历史文件，建议结合 glob/read 检查工作区后再作结论。"
                 )
 
@@ -638,6 +648,8 @@ class DshMemGraphPlugin:
             "active_directories": len(dirs),
             "workspace_files_detected": workspace_files_detected,
             "is_cold_start": is_cold_start,
+            "has_workspace_inventory": has_workspace_inventory,
+            "coverage_note": coverage_note,
             "coverage_warning": coverage_warning,
         }
 

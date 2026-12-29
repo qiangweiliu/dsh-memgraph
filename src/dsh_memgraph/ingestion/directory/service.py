@@ -20,6 +20,7 @@ from dsh_memgraph.domain.models import DirectoryNode
 from dsh_memgraph.domain.ports import DirectoryStorePort, FSWatcherPort
 from dsh_memgraph.ingestion.directory.coalescer import DirectoryEventCoalescer
 from dsh_memgraph.ingestion.directory.matcher import (
+    collect_file_briefs,
     collect_notable_files,
     compute_directory_fingerprint,
     detect_project_markers,
@@ -428,6 +429,12 @@ class DirectoryService:
             )
             is_project = bool(markers)
             sample_files = collect_notable_files(current, cur_patterns, limit=16)
+            file_briefs = collect_file_briefs(
+                current,
+                sample_files,
+                limit=10,
+                skip_readme=is_project,
+            )
             proj_summary = ""
             if is_project:
                 project_roots[current_str] = current_str
@@ -467,6 +474,7 @@ class DirectoryService:
                 project_markers=markers,
                 project_summary=proj_summary,
                 sample_files=sample_files,
+                file_briefs=file_briefs,
                 role_tag=role_tag,
                 dir_mtime_ns=dir_mtime_ns,
                 content_fingerprint=content_fp,

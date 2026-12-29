@@ -213,6 +213,77 @@ class TestDirectoryMapAndExternalDrift(unittest.TestCase):
                 finally:
                     daemon.stop()
 
+    def test_file_header_briefs_persisted_and_non_contradictory_cold_start_policy(self) -> None:
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "workspace"
+            ws.mkdir()
+            (ws / "decode-session.mjs").write_text(
+                "// Decode a DSH session log: concatenated zstd frames.\nimport fs from 'node:fs';\n",
+                encoding="utf-8",
+            )
+            (ws / "trajectory.md").write_text(
+                "# Session trajectory: demo\n- preset: standard\n",
+                encoding="utf-8",
+            )
+            (ws / "decompress.py").write_text(
+                'import os\nTARGET = "session-abc.jsonl.zstd"\n',
+                encoding="utf-8",
+            )
+            (ws / "driver-backup.reg").write_text(
+                'Windows Registry Editor Version 5.00\n\n'
+                '[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\bhound7]\n'
+                '"DisplayName"="Bus Hound Filter Driver"\n',
+                encoding="utf-8",
+            )
+            with zipfile.ZipFile(ws / "video-mode.dshpreset", "w") as zf:
+                zf.writestr("manifest.json", json.dumps({"name": "Video Production EN", "description": "English video preset"}))
+
+            raw = root / "raw"
+            raw.mkdir()
+            data = root / "data"
+            cfg = MemGraphConfig(
+                raw_memory_dir=str(raw),
+                plugin_data_dir=str(data),
+                directory=DirectoryConfig(watch_roots=[str(ws)]),
+            )
+            with DshMemGraphPlugin(cfg) as plugin:
+                plugin.sync(force=True)
+                ws_dirs = plugin.list_workspace_directories()
+                self.assertTrue(ws_dirs)
+                briefs = ws_dirs[0]["file_briefs"]
+                self.assertIn("Decode a DSH session log", briefs.get("decode-session.mjs", ""))
+                self.assertIn("Session trajectory: demo", briefs.get("trajectory.md", ""))
+                self.assertIn("session-abc.jsonl.zstd", briefs.get("decompress.py", ""))
+                self.assertIn("Bus Hound Filter Driver", briefs.get("driver-backup.reg", ""))
+                self.assertIn("Video Production EN", briefs.get("video-mode.dshpreset", ""))
+
+                # Cold start WITH workspace inventory must NOT emit contradictory glob/read coverage_warning
+                cov = plugin.get_coverage_summary()
+                self.assertTrue(cov["is_cold_start"])
+                self.assertTrue(cov["has_workspace_inventory"])
+                self.assertIsNone(cov["coverage_warning"])
+                self.assertTrue(cov["coverage_note"])
+
+                # Semantic locator should also match on file_briefs content
+                loc = plugin.locate_directories("Bus Hound", check_drift=False)
+                self.assertTrue(loc["matches"])
+                self.assertEqual(loc["matches"][0]["name"], "workspace")
+
+    def test_uuid_and_session_ids_do_not_trigger_false_date_extraction(self) -> None:
+        from datetime import date
+        from dsh_memgraph.retrieval.grounding import extract_target_days
+
+        ref = date(2026, 12, 29)
+        q_uuid = "对比dsh的session-dcf51edc-8e1e-4d82-9ac4-35320b25fd9c和session-5e4f1851-b1d4-4115-9ec2-1fab85923fcc会话"
+        self.assertEqual(extract_target_days(q_uuid, reference_day=ref), [])
+        self.assertEqual(extract_target_days("分析 session-213e95b4-0a8b-40fd-a5b2-739356f34664", reference_day=ref), [])
+        # Genuine short MM-DD and ISO dates still work
+        self.assertEqual(extract_target_days("12-28 做了什么", reference_day=ref), ["2026-12-28"])
+        self.assertEqual(extract_target_days("2026-12-28 做了什么", reference_day=ref), ["2026-12-28"])
+
 
 if __name__ == "__main__":
     unittest.main()

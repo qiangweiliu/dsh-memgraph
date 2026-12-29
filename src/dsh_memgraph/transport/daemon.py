@@ -159,7 +159,7 @@ class LocalHTTPDaemon:
                             ),
                         )
                     elif parsed.path == "/health":
-                        self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.2.5"})
+                        self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.2.6"})
                     elif parsed.path == "/settings":
                         self._send_json(HTTPStatus.OK, plugin.get_settings())
                     elif parsed.path == "/token-usage":
@@ -429,6 +429,8 @@ class LocalHTTPDaemon:
                             "active_directories": cov_summary["active_directories"],
                             "workspace_files_detected": cov_summary["workspace_files_detected"],
                             "is_cold_start": cov_summary["is_cold_start"],
+                            "has_workspace_inventory": cov_summary["has_workspace_inventory"],
+                            "coverage_note": cov_summary["coverage_note"],
                             "coverage_warning": cov_summary["coverage_warning"],
                             "recent_recalls_count": len(plugin.list_recall_audit(limit=20)),
                         }

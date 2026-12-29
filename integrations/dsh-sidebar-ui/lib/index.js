@@ -502,14 +502,29 @@ export function formatFastOverviewMemoryBlock({
   };
 
   const isColdStart = factEvents.length === 0 && agentEvents.length === 0;
+  const projectPaths = new Set(projList.map((p) => String(p.path || '').toLowerCase()));
+  const extraWsDirs = wsList.filter((d) => !projectPaths.has(String(d.path || '').toLowerCase()));
+  const hasWorkspaceInventory = projList.length > 0 || extraWsDirs.length > 0;
   const statusAttr = isColdStart ? 'cold_start_workspace_overview' : 'grounded_overview';
   const lines = [
     `<dsh-memgraph-memory status="${statusAttr}" mode="fast_path">`,
-    isColdStart
-      ? '[冷启动覆盖边界] 当前会话记忆图谱尚无已沉淀的实质会话事件（仅含测试/元查询的日期已被写门控过滤），但目录层已实时扫描到以下本地项目与工作区文件。如需了解具体脚本/文档细节，可直接用 read 查看对应文件，切勿因会话事件为 0 而断定本机无开发记录。'
-      : '[参考边界] 以下为本机知识图谱完整事件时间线（已按来源物理分离；涵盖会话记录与工作区 Git 提交里程碑）。',
-    ANTI_REDUNDANT_TOOL_NOTE,
   ];
+  if (isColdStart && hasWorkspaceInventory) {
+    lines.push(
+      '[冷启动覆盖边界] 当前会话事件图谱尚为 0（仅含测试/元查询的日期已被写门控过滤），但目录层已在本轮实时完成磁盘新鲜度校验，下方已完整列出工作区项目、目录与核心文件说明。',
+      '[执行策略] 回答宏观盘点/概览问题时，请直接综合本段已核验信息用清晰中文作答，切勿因会话事件为 0 而断定本机无开发记录，也不要重复调用 glob、memory_* 或重读已摘要的 README/脚本；仅当用户明确追问某一具体文件的完整源码或日志内容时，再针对性调用 read。',
+    );
+  } else if (isColdStart) {
+    lines.push(
+      '[冷启动覆盖边界] 当前会话记忆图谱与已监听工作区均为空。',
+      '[执行策略] 图谱为空不代表本机无任何历史文件，建议先使用 glob/read 核查当前工作区后再作结论。',
+    );
+  } else {
+    lines.push(
+      '[参考边界] 以下为本机知识图谱完整事件时间线（已按来源物理分离；涵盖会话记录与工作区 Git 提交里程碑）。',
+      ANTI_REDUNDANT_TOOL_NOTE,
+    );
+  }
   const prefLines = (Array.isArray(preferences) ? preferences : [])
     .slice(0, 4)
     .map((p) => String(p?.summary || p?.title || p || '').trim())
@@ -530,27 +545,47 @@ export function formatFastOverviewMemoryBlock({
   if (projList.length > 0) {
     lines.push('\n### 已识别本地项目');
     projList.slice(0, 10).forEach((p) => {
-      const files = Array.isArray(p.sample_files) && p.sample_files.length
-        ? ` | 代表文件: ${p.sample_files.slice(0, 6).join(', ')}`
-        : '';
-      lines.push(`- ${p.name} (${p.path}): ${String(p.summary || '').slice(0, 140)}${files}`);
+      const briefs = (p.file_briefs && typeof p.file_briefs === 'object') ? p.file_briefs : {};
+      const briefEntries = Object.entries(briefs).slice(0, 6);
+      const briefNames = new Set(briefEntries.map(([k]) => k));
+      const restFiles = (Array.isArray(p.sample_files) ? p.sample_files : [])
+        .filter((f) => !briefNames.has(f))
+        .slice(0, 6);
+      const summary = String(p.summary || '').slice(0, 180);
+      lines.push(`- **${p.name}** (${p.path}): ${summary}`);
+      briefEntries.forEach(([fname, desc]) => {
+        lines.push(`  - \`${fname}\`: ${String(desc).slice(0, 100)}`);
+      });
+      if (restFiles.length > 0) {
+        lines.push(`  - 其他代表文件: ${restFiles.join(', ')}`);
+      }
     });
   }
-  const projectPaths = new Set(projList.map((p) => String(p.path || '').toLowerCase()));
-  const extraWsDirs = wsList.filter((d) => !projectPaths.has(String(d.path || '').toLowerCase()));
   if (extraWsDirs.length > 0) {
-    lines.push('\n### 工作区活跃目录与文件清单（非标准项目目录）');
+    lines.push('\n### 工作区活跃目录与核心文件说明（已实时核验）');
     extraWsDirs.slice(0, 8).forEach((d) => {
-      const files = Array.isArray(d.sample_files) && d.sample_files.length
-        ? d.sample_files.slice(0, 12).join(', ')
-        : '';
-      const desc = d.summary ? String(d.summary).slice(0, 160) : (files ? `主要文件: ${files}` : '');
-      lines.push(`- ${d.name} (${d.path}): ${desc}${files && !desc.includes(files.slice(0, 20)) ? ` | 文件: ${files}` : ''}`);
+      const briefs = (d.file_briefs && typeof d.file_briefs === 'object') ? d.file_briefs : {};
+      const sampleFiles = Array.isArray(d.sample_files) ? d.sample_files.slice(0, 14) : [];
+      const briefEntries = Object.entries(briefs).slice(0, 10);
+      const briefNames = new Set(briefEntries.map(([k]) => k));
+      const restFiles = sampleFiles.filter((f) => !briefNames.has(f));
+      lines.push(`- **${d.name}** (${d.path})`);
+      if (briefEntries.length > 0) {
+        briefEntries.forEach(([fname, desc]) => {
+          lines.push(`  - \`${fname}\`: ${String(desc).slice(0, 100)}`);
+        });
+        if (restFiles.length > 0) {
+          lines.push(`  - 其他文件: ${restFiles.join(', ')}`);
+        }
+      } else {
+        const desc = d.summary ? String(d.summary).slice(0, 160) : (sampleFiles.length ? `主要文件: ${sampleFiles.join(', ')}` : '');
+        if (desc) lines.push(`  - ${desc}`);
+      }
     });
   }
   if (coverage?.coverage_warning) {
     lines.push(`\n[覆盖提示] ${coverage.coverage_warning}`);
-  } else if (covHint) {
+  } else if (!isColdStart && covHint) {
     lines.push(`\n[图谱覆盖] ${covHint}`);
   }
   lines.push('</dsh-memgraph-memory>');
@@ -993,8 +1028,8 @@ const TOOL_SPECS = [
           filtered_only_days: filteredOnly,
         };
         if (substantive.length === 0) {
-          out.coverage_warning =
-            '当前会话记忆图谱暂无实质会话事件（图谱仅索引已同步的历史会话，不包含未产生会话记录的工作区散落脚本与文件）。回答本机做过什么前，请务必查看 memory_projects（含 workspace_directories 文件清单）或用 glob/read 实地核查工作区，切勿断定本机无开发记录。';
+          out.coverage_note =
+            '当前会话记忆图谱暂无实质会话事件（仅含测试/元查询的日期已被过滤）。请查看 memory_projects 获取已核验的工作区项目与核心文件摘要；仅当用户追问具体源码或未监听目录时再调用 glob/read。';
         }
         return { status: res.status, data: out };
       }
@@ -1084,9 +1119,14 @@ const TOOL_SPECS = [
         if (projRes?.data?.workspace_directories) {
           out.workspace_directories = projRes.data.workspace_directories;
         }
-        out.coverage_warning =
-          projRes?.data?.coverage?.coverage_warning
-          || '当前记忆图谱尚无已索引会话事件（冷启动或仅有过滤掉的测试会话）。请结合 workspace_directories 或使用 glob/read 检查工作区文件，切勿直接断定本机无工作记录。';
+        if (projRes?.data?.coverage?.coverage_warning) {
+          out.coverage_warning = projRes.data.coverage.coverage_warning;
+        } else if (projRes?.data?.coverage?.coverage_note) {
+          out.coverage_note = projRes.data.coverage.coverage_note;
+        } else {
+          out.coverage_warning =
+            '当前记忆图谱尚无已索引会话事件（冷启动或仅有过滤掉的测试会话）。请结合 workspace_directories 或使用 glob/read 检查工作区文件，切勿直接断定本机无工作记录。';
+        }
       }
       if (args?.include_mermaid) {
         const qs = args.scope ? `?scope=${encodeURIComponent(String(args.scope))}` : '';

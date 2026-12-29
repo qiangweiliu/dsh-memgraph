@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import json
 import os
+import re
+import zipfile
 from pathlib import Path
 
 
@@ -207,6 +210,276 @@ def collect_notable_files(
 
     scored.sort(key=lambda x: (x[0], x[1].lower()))
     return [name for _, name in scored[:limit]]
+
+
+_C_COMMENT_EXTS: frozenset[str] = frozenset(
+    {
+        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+        ".cpp", ".cc", ".cxx", ".c", ".h", ".hpp",
+        ".go", ".rs", ".java", ".kt", ".cs", ".swift", ".php",
+    }
+)
+_HASH_COMMENT_EXTS: frozenset[str] = frozenset({".py", ".sh", ".ps1", ".rb"})
+_TARGET_ARTIFACT_RE = re.compile(
+    r"""['"]([^'"\r\n]{3,80}\.(?:jsonl|zstd|zst|asar|sqlite3|db|json|md|csv|yml|yaml|toml|reg|dshpreset|exe|dll|log))['"]""",
+    re.IGNORECASE,
+)
+_ENV_HINT_RE = re.compile(r"\b((?:DSH|OPENAI|ANTHROPIC|MEMGRAPH)_[A-Z0-9_]{2,32})\b")
+_USAGE_HINT_RE = re.compile(r"usage:\s*([^\r\n'\"]{4,90})", re.IGNORECASE)
+
+
+def _clean_brief(text: str, max_len: int = 96) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "")).strip(" -:;|\t\r\n")
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 1].rstrip() + "…"
+    return cleaned
+
+
+def _extract_factual_script_fallback(head_text: str) -> str:
+    """Strictly factual 1-line fallback for headerless helper scripts (no guessing, no AST)."""
+    m_usage = _USAGE_HINT_RE.search(head_text)
+    if m_usage:
+        return _clean_brief(f"CLI 脚本 ({m_usage.group(1)})")
+    targets: list[str] = []
+    for raw in _TARGET_ARTIFACT_RE.findall(head_text):
+        # Use basename if a full path was quoted so briefs stay compact and readable
+        base = raw.replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if base and base not in targets:
+            targets.append(base)
+        if len(targets) >= 2:
+            break
+    envs: list[str] = []
+    for env_name in _ENV_HINT_RE.findall(head_text):
+        if env_name not in envs:
+            envs.append(env_name)
+        if len(envs) >= 2:
+            break
+    hints = targets + [e for e in envs if e not in targets]
+    if hints:
+        return _clean_brief(f"工具脚本（涉及: {', '.join(hints[:2])}）")
+    return ""
+
+
+def extract_file_brief(file_path: Path, *, max_bytes: int = 1024) -> str:
+    """Zero-LLM bounded read-only extraction of a 1-line purpose hint from a file header.
+
+    Reads at most `max_bytes` from text/code/markdown/registry headers (or manifest.json
+    inside small `.dshpreset` zip bundles) so L1B can describe notable workspace files
+    without scanning full source code.
+    """
+    try:
+        if not file_path.is_file():
+            return ""
+        ext = file_path.suffix.lower()
+        name_low = file_path.name.lower()
+    except OSError:
+        return ""
+
+    if ext == ".dshpreset":
+        try:
+            if file_path.stat().st_size <= 2_000_000 and zipfile.is_zipfile(file_path):
+                with zipfile.ZipFile(file_path, "r") as zf:
+                    for cand in ("manifest.json", "preset/manifest.json"):
+                        if cand in zf.namelist():
+                            raw = zf.read(cand)[:4096].decode("utf-8-sig", errors="replace")
+                            meta = json.loads(raw)
+                            label = str(meta.get("name") or meta.get("title") or meta.get("id") or "").strip()
+                            desc = str(meta.get("description") or "").strip()
+                            if label and desc:
+                                return _clean_brief(f"DSH 预设包: {label} — {desc}")
+                            if label or desc:
+                                return _clean_brief(f"DSH 预设包: {label or desc}")
+        except Exception:
+            pass
+        return "DSH 预设配置包"
+
+    if ext == ".reg":
+        try:
+            with file_path.open("rb") as fh:
+                raw_bytes = fh.read(max_bytes)
+            if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+                text = raw_bytes.decode("utf-16", errors="replace")
+            else:
+                text = raw_bytes.decode("utf-8-sig", errors="replace")
+            key_match = re.search(r"\[(HKEY_[^\]]+)\]", text)
+            disp_match = re.search(r'"DisplayName"\s*=\s*"([^"]+)"', text)
+            key_tail = ""
+            if key_match:
+                parts = [p for p in key_match.group(1).split("\\") if p]
+                key_tail = "\\".join(parts[-2:]) if len(parts) >= 2 else key_match.group(1)
+            if disp_match and key_tail:
+                return _clean_brief(f"Windows 注册表备份: {disp_match.group(1)} ({key_tail})")
+            if disp_match:
+                return _clean_brief(f"Windows 注册表备份: {disp_match.group(1)}")
+            if key_tail:
+                return _clean_brief(f"Windows 注册表备份 ({key_tail})")
+            return "Windows 注册表导出/备份"
+        except OSError:
+            return ""
+
+    if ext in {".md", ".txt", ".rst"}:
+        try:
+            with file_path.open("rb") as fh:
+                raw_bytes = fh.read(max_bytes)
+            if b"\x00" in raw_bytes[:256]:
+                return ""
+            text = raw_bytes.decode("utf-8-sig", errors="replace")
+            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            heading = ""
+            sub = ""
+            for ln in lines:
+                if ln.startswith(("![", "[![", "```", "---", "===")):
+                    continue
+                if ln.startswith("#"):
+                    if not heading:
+                        heading = ln.lstrip("#").strip()
+                    continue
+                if ln.startswith("- cwd:"):
+                    continue
+                if not sub:
+                    sub = ln.lstrip("-* ").strip()
+                    if heading:
+                        break
+            if heading and sub and len(heading) < 58:
+                return _clean_brief(f"{heading} ({sub})")
+            return _clean_brief(heading or sub)
+        except OSError:
+            return ""
+
+    if ext in {".json", ".toml"}:
+        try:
+            with file_path.open("rb") as fh:
+                raw_bytes = fh.read(min(4096, max(max_bytes, 2048)))
+            if b"\x00" in raw_bytes[:256]:
+                return ""
+            text = raw_bytes.decode("utf-8-sig", errors="replace")
+            if ext == ".json":
+                try:
+                    obj = json.loads(text)
+                    if isinstance(obj, dict):
+                        desc = str(obj.get("description") or "").strip()
+                        title = str(obj.get("name") or obj.get("title") or "").strip()
+                        if desc:
+                            return _clean_brief(desc)
+                        if title and title.lower() != name_low:
+                            return _clean_brief(title)
+                except Exception:
+                    pass
+            else:
+                m = re.search(r'(?m)^\s*description\s*=\s*"([^"]+)"', text)
+                if m:
+                    return _clean_brief(m.group(1))
+        except OSError:
+            return ""
+        return ""
+
+    if ext in _C_COMMENT_EXTS or ext in _HASH_COMMENT_EXTS:
+        try:
+            with file_path.open("rb") as fh:
+                raw_bytes = fh.read(max_bytes)
+            if b"\x00" in raw_bytes[:256]:
+                return ""
+            text = raw_bytes.decode("utf-8-sig", errors="replace")
+        except OSError:
+            return ""
+
+        lines = text.splitlines()
+        idx = 0
+        while idx < len(lines):
+            s = lines[idx].strip()
+            if not s or s.startswith("#!") or s.startswith("# -*-") or s.startswith("# coding"):
+                idx += 1
+                continue
+            break
+
+        if ext in _C_COMMENT_EXTS and idx < len(lines):
+            first = lines[idx].strip()
+            if first.startswith("//"):
+                buf: list[str] = []
+                while idx < len(lines) and len(buf) < 3:
+                    cur = lines[idx].strip()
+                    if not cur.startswith("//"):
+                        break
+                    body = cur.lstrip("/").strip()
+                    idx += 1
+                    # Skip decorative divider lines like // ====== or // ------
+                    if not body or re.fullmatch(r"[=\-*_~#/.:+]{3,}", body):
+                        continue
+                    if not body.startswith(("eslint", "@ts-", "prettier")):
+                        buf.append(body)
+                if buf:
+                    return _clean_brief(" ".join(buf))
+            elif first.startswith("/*"):
+                block_text = "\n".join(lines[idx : idx + 8])
+                end_pos = block_text.find("*/")
+                inner = block_text[2:end_pos] if end_pos != -1 else block_text[2:]
+                cleaned_lines = [
+                    ln.strip().lstrip("*").strip()
+                    for ln in inner.splitlines()
+                    if ln.strip().lstrip("*").strip()
+                ]
+                if cleaned_lines:
+                    return _clean_brief(" ".join(cleaned_lines[:2]))
+            return _extract_factual_script_fallback(text)
+
+        if ext in _HASH_COMMENT_EXTS and idx < len(lines):
+            if ext == ".py":
+                while idx < len(lines) and lines[idx].strip().startswith("from __future__"):
+                    idx += 1
+                while idx < len(lines) and not lines[idx].strip():
+                    idx += 1
+            if idx < len(lines):
+                first = lines[idx].strip()
+                if ext == ".py" and first.startswith(('"""', "'''")):
+                    quote = first[:3]
+                    rest = first[3:]
+                    if quote in rest:
+                        doc = rest.split(quote, 1)[0]
+                    else:
+                        doc_lines = [rest]
+                        for j in range(idx + 1, min(len(lines), idx + 6)):
+                            if quote in lines[j]:
+                                doc_lines.append(lines[j].split(quote, 1)[0])
+                                break
+                            doc_lines.append(lines[j])
+                        doc = " ".join(x.strip() for x in doc_lines if x.strip())
+                    if doc.strip():
+                        return _clean_brief(doc)
+                if first.startswith("#"):
+                    buf = []
+                    while idx < len(lines) and len(buf) < 3:
+                        cur = lines[idx].strip()
+                        if not cur.startswith("#"):
+                            break
+                        body = cur.lstrip("#").strip()
+                        if body:
+                            buf.append(body)
+                        idx += 1
+                    if buf:
+                        return _clean_brief(" ".join(buf))
+            return _extract_factual_script_fallback(text)
+
+    return ""
+
+
+def collect_file_briefs(
+    directory: Path,
+    sample_files: list[str],
+    *,
+    limit: int = 10,
+    skip_readme: bool = False,
+) -> dict[str, str]:
+    """Collect compact 1-line header briefs for notable direct files in a directory."""
+    briefs: dict[str, str] = {}
+    for fname in sample_files:
+        if len(briefs) >= limit:
+            break
+        if skip_readme and fname.lower() in {"readme.md", "readme.txt", "readme.rst"}:
+            continue
+        brief = extract_file_brief(directory / fname)
+        if brief:
+            briefs[fname] = brief
+    return briefs
 
 
 _MANIFEST_AND_DOC_FILENAMES: frozenset[str] = frozenset(
