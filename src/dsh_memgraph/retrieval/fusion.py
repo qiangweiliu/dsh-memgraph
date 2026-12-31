@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections import defaultdict
 from datetime import date
 
@@ -13,11 +14,25 @@ from dsh_memgraph.domain.models import (
     RetrievalHit,
     TemporalGraphEdge,
 )
-from dsh_memgraph.domain.ports import GraphStorePort, SearchHit
+from dsh_memgraph.domain.ports import GraphStorePort, SearchHit, SearchIndexPort
+
+_DIV_TOKEN_RE = re.compile(r"[a-z0-9_.-]{2,}|[\u4e00-\u9fff]{2,}")
+
+
+def _diversity_tokens(text: str) -> set[str]:
+    low = (text or "").lower()
+    out: set[str] = set()
+    for m in _DIV_TOKEN_RE.findall(low):
+        if m[0] >= "\u4e00" and len(m) > 2:
+            for i in range(len(m) - 1):
+                out.add(m[i : i + 2])
+        else:
+            out.add(m)
+    return out
 
 
 class RRFFusionEngine:
-    """Combines ranked candidate lists from heterogeneous retrieval arms via RRF."""
+    """Combines ranked candidate lists from heterogeneous retrieval arms via RRF + Late Interaction + SYNAPSE MMR."""
 
     SOURCE_ORIGIN_PRIORS: dict[str, float] = {
         "user_fact": 1.20,
@@ -26,9 +41,15 @@ class RRFFusionEngine:
         "agent_output": 0.55,
     }
 
-    def __init__(self, config: ArbitrationConfig, graph_store: GraphStorePort) -> None:
+    def __init__(
+        self,
+        config: ArbitrationConfig,
+        graph_store: GraphStorePort,
+        search_index: SearchIndexPort | None = None,
+    ) -> None:
         self.config = config
         self.graph_store = graph_store
+        self.search_index = search_index
 
     def fuse(
         self,
@@ -39,6 +60,7 @@ class RRFFusionEngine:
         only_valid: bool = True,
         as_of: str | None = None,
         allowed_project_id: str | None = None,
+        query: str = "",
     ) -> list[RetrievalHit]:
         rrf_scores: dict[str, float] = defaultdict(float)
         arm_ranks: dict[str, dict[str, int]] = defaultdict(dict)
@@ -57,6 +79,14 @@ class RRFFusionEngine:
         # Bound candidate hydration to O(top_k) point lookups instead of scanning the full graph
         max_candidates = max(top_k * 4, 64)
         top_candidates = sorted(rrf_scores.items(), key=lambda kv: (-kv[1], kv[0]))[:max_candidates]
+        maxsim_scores: dict[str, float] = {}
+        if query and self.search_index is not None:
+            try:
+                maxsim_scores = self.search_index.rerank_late_interaction(
+                    query, [nid for nid, _ in top_candidates]
+                )
+            except Exception:
+                maxsim_scores = {}
         node_cache: dict[str, GraphNode | None] = {}
 
         def _get_node(node_id: str) -> GraphNode | None:
@@ -103,7 +133,9 @@ class RRFFusionEngine:
             decay = self._time_decay(node.day, today, source_origin=source_origin, event_kind=event_kind)
             day_boost = 1.35 if (node.day and node.day in day_set) else 1.0
             type_prior = {
+                NodeType.PROCEDURAL: 1.16,
                 NodeType.EVENT: 1.12,
+                NodeType.FORESIGHT: 1.06,
                 NodeType.COMMUNITY: 1.02,
                 NodeType.DAY: 0.96,
                 NodeType.PROJECT: 0.90,
@@ -115,8 +147,9 @@ class RRFFusionEngine:
                 if node.node_type == NodeType.EVENT and source_origin
                 else 1.0
             )
+            late_boost = 1.0 + 0.25 * float(maxsim_scores.get(nid, 0.0))
 
-            final_score = base_rrf * type_prior * source_prior * (0.75 + 0.25 * importance) * decay * day_boost
+            final_score = base_rrf * type_prior * source_prior * (0.75 + 0.25 * importance) * decay * day_boost * late_boost
 
             related_nodes = []
             incident_edges = self.graph_store.list_edges(node_id=nid, only_valid=only_valid, as_of=as_of)
@@ -148,6 +181,7 @@ class RRFFusionEngine:
                     day=node.day,
                     occurred_at=str(node.properties.get("occurred_at")) if node.properties.get("occurred_at") else None,
                     event_kind=event_kind,
+                    memory_layer=str(node.properties.get("memory_layer")) if node.properties.get("memory_layer") else None,
                     source_origin=source_origin,
                     source_turns=int(node.properties["source_turns"]) if "source_turns" in node.properties else None,
                     confidence=confidence,
@@ -155,6 +189,7 @@ class RRFFusionEngine:
                     decisions=[str(d) for d in node.properties.get("decisions", []) if str(d).strip()],
                     pitfalls=[str(p) for p in node.properties.get("pitfalls", []) if str(p).strip()],
                     process_steps=[str(s) for s in node.properties.get("process_steps", []) if str(s).strip()],
+                    foresight_items=[str(f) for f in node.properties.get("foresight_items", []) if str(f).strip()],
                     related_paths=node.related_paths_list,
                     related_nodes=related_nodes,
                     provenance=node.provenance_list,
@@ -162,7 +197,67 @@ class RRFFusionEngine:
             )
 
         ranked.sort(key=lambda h: (-h.score, h.node_id))
-        return ranked[:top_k]
+        return self._apply_lateral_inhibition_mmr(ranked, top_k=top_k)
+
+    @staticmethod
+    def _apply_lateral_inhibition_mmr(hits: list[RetrievalHit], top_k: int) -> list[RetrievalHit]:
+        """SYNAPSE Lateral Inhibition / MMR: suppress near-duplicate event echoes in final Top-K."""
+        if len(hits) <= 2:
+            return hits[:top_k]
+        selected: list[RetrievalHit] = []
+        demoted: list[RetrievalHit] = []
+        seen_sigs: list[set[str]] = []
+        for h in hits:
+            if h.node_type in {NodeType.EVENT.value, NodeType.PROCEDURAL.value}:
+                sig = _diversity_tokens(f"{h.title} {h.summary[:140]}")
+                duplicate = False
+                if len(sig) >= 3:
+                    for prev in seen_sigs:
+                        union = len(sig | prev)
+                        if union and (len(sig & prev) / union) >= 0.72:
+                            duplicate = True
+                            break
+                if duplicate:
+                    h.score = round(h.score * 0.65, 5)
+                    demoted.append(h)
+                else:
+                    seen_sigs.append(sig)
+                    selected.append(h)
+            else:
+                selected.append(h)
+        combined = selected + demoted
+        return combined[:top_k]
+
+    def evaluate_crag(
+        self,
+        query: str,
+        hits: list[RetrievalHit],
+        detected_days: list[str],
+    ) -> str:
+        """CRAG post-retrieval quality gate returning 'correct' | 'ambiguous' | 'incorrect'."""
+        if detected_days:
+            return "correct" if hits else "incorrect"
+        if not hits:
+            return "incorrect"
+        top = hits[0]
+        multi_arm = len(top.arm_ranks) >= 2
+        if multi_arm and top.score >= 0.022:
+            return "correct"
+        if top.score >= 0.032:
+            return "correct"
+        if self.search_index is not None and query.strip():
+            try:
+                ms = self.search_index.rerank_late_interaction(query, [h.node_id for h in hits[:3]])
+                best_ms = max(ms.values(), default=0.0)
+                if best_ms >= 0.45:
+                    return "correct"
+                if best_ms < 0.12 and top.score < 0.014:
+                    return "incorrect"
+            except Exception:
+                pass
+        if top.score < 0.012:
+            return "incorrect"
+        return "ambiguous"
 
     def should_escalate(self, local_hits: list[RetrievalHit]) -> bool:
         """Gate deciding whether HYBRID_ESCALATE must promote a weak local recall to GLOBAL."""

@@ -58,7 +58,7 @@ class RetrievalService:
         self.ppr_arm = GraphPPRArm(scope_port, config)
         self.fts_arm = LexicalFTSArm(search_index)
         self.vec_arm = SemanticVectorArm(search_index, embedding_port=embedding_port)
-        self.fusion = RRFFusionEngine(config, graph_store)
+        self.fusion = RRFFusionEngine(config, graph_store, search_index=search_index)
 
     def query(self, ctx: QueryContext) -> QueryResult:
         run_id = self.observer.active_run_id(PipelineKind.QUERY)
@@ -88,11 +88,13 @@ class RetrievalService:
             run_id,
             "q_arbiter",
             StageState.DONE,
-            summary=f"策略={decision.strategy.value} ({decision.stage}, conf={decision.confidence:.2f})",
+            summary=f"策略={decision.strategy.value} ({decision.stage}, views={','.join(decision.active_views)})",
             metrics={
                 "strategy": decision.strategy.value,
                 "stage": decision.stage,
                 "confidence": decision.confidence,
+                "active_views": list(decision.active_views),
+                "token_budget": decision.token_budget,
                 "reasons": list(decision.reasons),
             },
         )
@@ -108,6 +110,7 @@ class RetrievalService:
                 as_of=decision.as_of,
                 top_k=plan.top_k,
                 arms_tracker=decision.arms_used,
+                active_views=decision.active_views,
                 run_id=run_id,
                 token=token,
             )
@@ -120,6 +123,7 @@ class RetrievalService:
                 as_of=decision.as_of,
                 top_k=plan.top_k,
                 arms_tracker=decision.arms_used,
+                active_views=decision.active_views,
                 run_id=run_id,
                 token=token,
             )
@@ -134,6 +138,7 @@ class RetrievalService:
                 as_of=decision.as_of,
                 top_k=plan.top_k,
                 arms_tracker=decision.arms_used,
+                active_views=decision.active_views,
                 run_id=run_id,
                 token=token,
             )
@@ -159,6 +164,7 @@ class RetrievalService:
                     as_of=decision.as_of,
                     top_k=plan.top_k,
                     arms_tracker=decision.arms_used,
+                    active_views=decision.active_views,
                     run_id=run_id,
                     token=token,
                 )
@@ -172,6 +178,42 @@ class RetrievalService:
                     summary=f"局部命中充分 (hits={len(local_hits)})，保持 LOCAL",
                     metrics={"local_hits": len(local_hits), "escalated": False},
                 )
+
+        # CRAG post-retrieval corrective gate: widen restricted views on ambiguous recall
+        verdict = self.fusion.evaluate_crag(ctx.query, hits, decision.detected_days)
+        if verdict == "ambiguous" and len(decision.active_views) < 4 and not decision.detected_days:
+            all_views = ["spatial", "temporal", "causal", "semantic"]
+            decision.active_views = all_views
+            decision.reasons.append("CRAG ambiguous: widened MAGMA views to all 4 orthogonal graphs")
+            if decision.strategy == QueryStrategy.LOCAL:
+                widened = self._execute_local(
+                    query=ctx.query,
+                    project_id=decision.anchor_project_id,
+                    dir_id=decision.anchor_dir_id,
+                    detected_days=decision.detected_days,
+                    only_valid=only_valid,
+                    as_of=decision.as_of,
+                    top_k=plan.top_k,
+                    arms_tracker=decision.arms_used,
+                    active_views=all_views,
+                    run_id=run_id,
+                    token=token,
+                )
+            else:
+                widened = self._execute_global(
+                    query=ctx.query,
+                    detected_days=decision.detected_days,
+                    only_valid=only_valid,
+                    as_of=decision.as_of,
+                    top_k=plan.top_k,
+                    arms_tracker=decision.arms_used,
+                    active_views=all_views,
+                    run_id=run_id,
+                    token=token,
+                )
+            hits = self.fusion.merge_hits(hits, widened, plan.top_k)
+            verdict = self.fusion.evaluate_crag(ctx.query, hits, decision.detected_days)
+        decision.crag_verdict = verdict
 
         if plan.hydrate:
             token.raise_if_cancelled("q_hydrate", policy="immediate_abort")
@@ -223,6 +265,7 @@ class RetrievalService:
         as_of: str | None,
         top_k: int,
         arms_tracker: list[str],
+        active_views: list[str] | None = None,
         run_id: str | None = None,
         token: CancellationToken = NEVER_CANCELLED,
     ) -> list[RetrievalHit]:
@@ -236,6 +279,7 @@ class RetrievalService:
             only_valid=only_valid,
             as_of=as_of,
             top_k=max(top_k * 2, 16),
+            active_views=active_views,
         )
         self.observer.update_stage(
             run_id, "q_arm_ppr", StageState.DONE, summary=f"[LOCAL] 命中 {len(ppr_hits)} 个节点", metrics={"local_ppr_hits": len(ppr_hits)}
@@ -284,6 +328,7 @@ class RetrievalService:
             only_valid=only_valid,
             as_of=as_of,
             allowed_project_id=project_id,
+            query=query,
         )
         self.observer.update_stage(
             run_id,
@@ -302,6 +347,7 @@ class RetrievalService:
         as_of: str | None,
         top_k: int,
         arms_tracker: list[str],
+        active_views: list[str] | None = None,
         run_id: str | None = None,
         token: CancellationToken = NEVER_CANCELLED,
     ) -> list[RetrievalHit]:
@@ -313,6 +359,7 @@ class RetrievalService:
             only_valid=only_valid,
             as_of=as_of,
             top_k=max(top_k * 2, 20),
+            active_views=active_views,
         )
         self.observer.update_stage(
             run_id, "q_arm_ppr", StageState.DONE, summary=f"[GLOBAL] 命中 {len(ppr_hits)} 个节点", metrics={"global_ppr_hits": len(ppr_hits)}
@@ -361,6 +408,7 @@ class RetrievalService:
             only_valid=only_valid,
             as_of=as_of,
             allowed_project_id=None,
+            query=query,
         )
         self.observer.update_stage(
             run_id,

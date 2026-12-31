@@ -22,8 +22,10 @@ from dsh_memgraph.ingestion.directory.coalescer import DirectoryEventCoalescer
 from dsh_memgraph.ingestion.directory.matcher import (
     collect_file_briefs,
     collect_notable_files,
+    compute_directory_file_ranks,
     compute_directory_fingerprint,
     detect_project_markers,
+    extract_scoped_rules,
     get_dir_inode,
     infer_directory_role,
     load_local_ignore_patterns,
@@ -429,6 +431,18 @@ class DirectoryService:
             )
             is_project = bool(markers)
             sample_files = collect_notable_files(current, cur_patterns, limit=16)
+            file_ranks = compute_directory_file_ranks(current, sample_files)
+            if file_ranks:
+                # Promote high-PageRank architectural hub files ahead of flat alphabetical code files
+                sample_files = sorted(
+                    sample_files,
+                    key=lambda fn: (
+                        0 if fn.lower() in {"readme.md", "package.json", "pyproject.toml"} else 1,
+                        -float(file_ranks.get(fn, 0.0)),
+                        fn.lower(),
+                    ),
+                )
+            scoped_rules = extract_scoped_rules(current)
             file_briefs = collect_file_briefs(
                 current,
                 sample_files,
@@ -475,6 +489,8 @@ class DirectoryService:
                 project_summary=proj_summary,
                 sample_files=sample_files,
                 file_briefs=file_briefs,
+                file_ranks=file_ranks,
+                scoped_rules=scoped_rules,
                 role_tag=role_tag,
                 dir_mtime_ns=dir_mtime_ns,
                 content_fingerprint=content_fp,

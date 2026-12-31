@@ -229,6 +229,8 @@ class DshMemGraphPlugin:
                     "markers": list(p.properties.get("markers") or []),
                     "sample_files": list(p.properties.get("sample_files") or [])[:12],
                     "file_briefs": dict(p.properties.get("file_briefs") or {}),
+                    "file_ranks": dict(p.properties.get("file_ranks") or {}),
+                    "scoped_rules": list(p.properties.get("scoped_rules") or [])[:6],
                     "event_count": len(matched_events),
                     "recent_events": matched_events[:8],
                 }
@@ -450,6 +452,8 @@ class DshMemGraphPlugin:
                         "summary": d.project_summary,
                         "sample_files": list(d.sample_files[:10]),
                         "file_briefs": dict(d.file_briefs or {}),
+                        "file_ranks": dict(d.file_ranks or {}),
+                        "scoped_rules": list(d.scoped_rules or [])[:6],
                         "matched_reasons": reasons[:4],
                         "related_events": rel_evs,
                         "dir_mtime_ns": d.dir_mtime_ns,
@@ -604,6 +608,8 @@ class DshMemGraphPlugin:
                     "summary": d.project_summary,
                     "sample_files": list(d.sample_files[:14]),
                     "file_briefs": dict(d.file_briefs or {}),
+                    "file_ranks": dict(d.file_ranks or {}),
+                    "scoped_rules": list(d.scoped_rules or [])[:6],
                 }
             )
         # Prioritize non-project workspace roots / shallow directories with notable loose files first
@@ -663,6 +669,7 @@ class DshMemGraphPlugin:
                         "event_id": ev.event_id,
                         "day": ev.day,
                         "event_kind": ev.event_kind,
+                        "memory_layer": ev.memory_layer,
                         "title": ev.title,
                         "summary": ev.summary,
                         "decisions": ev.decisions[:4],
@@ -672,6 +679,195 @@ class DshMemGraphPlugin:
                 if len(items) >= limit:
                     break
         return items
+
+    def list_procedural_playbooks(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return distilled Procedural Playbooks (pitfall -> verified fix) from Sleep-Time Compute."""
+        from dsh_memgraph.domain.models import NodeType
+
+        nodes = self.container.graph_store.list_nodes(node_type=NodeType.PROCEDURAL)
+        nodes.sort(
+            key=lambda n: (
+                -int((n.properties or {}).get("support_count", 1)),
+                -n.importance_score,
+                n.node_id,
+            )
+        )
+        return [
+            {
+                "node_id": n.node_id,
+                "title": n.label,
+                "summary": n.summary_text,
+                "symptom": str((n.properties or {}).get("symptom") or ""),
+                "remedy": str((n.properties or {}).get("remedy") or ""),
+                "support_count": int((n.properties or {}).get("support_count", 1)),
+                "project_id": n.project_id,
+                "related_paths": n.related_paths_list[:4],
+                "updated_at": n.updated_at,
+            }
+            for n in nodes[:limit]
+        ]
+
+    def list_foresight_items(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return EverMemOS pending future intents / reminders."""
+        from dsh_memgraph.domain.models import NodeType
+
+        nodes = self.container.graph_store.list_nodes(node_type=NodeType.FORESIGHT)
+        nodes.sort(key=lambda n: (str(n.day or ""), n.node_id), reverse=True)
+        return [
+            {
+                "node_id": n.node_id,
+                "day": n.day,
+                "label": n.label,
+                "summary": n.summary_text,
+                "status": str((n.properties or {}).get("status") or "open"),
+                "source_event_id": (n.properties or {}).get("source_event_id"),
+                "project_id": n.project_id,
+            }
+            for n in nodes[:limit]
+        ]
+
+    def get_scoped_rules_for_cwd(self, cwd: str | None) -> list[str]:
+        """Anthropic Progressive Disclosure: return directory-scoped rules matching the active CWD ancestry."""
+        if not cwd or not cwd.strip():
+            return []
+        cand = cwd.replace("\\", "/").rstrip("/").lower()
+        dirs = self.container.directory_store.list_directories(only_existing=True)
+        matched_dirs = []
+        for d in dirs:
+            if not d.scoped_rules:
+                continue
+            d_norm = d.path.replace("\\", "/").rstrip("/").lower()
+            if cand == d_norm or cand.startswith(d_norm + "/"):
+                matched_dirs.append((len(d_norm), d))
+        matched_dirs.sort(key=lambda kv: kv[0])
+        rules: list[str] = []
+        for _, d in matched_dirs:
+            for r in d.scoped_rules:
+                if r not in rules:
+                    rules.append(r)
+        return rules[:8]
+
+    def list_event_log(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Inspect the append-only Event-Sourced local-first projection log."""
+        return self.container.graph_store.list_event_log(limit=limit)
+
+    def export_memory_index_markdown(self, *, write_to_disk: bool = True) -> dict[str, Any]:
+        """Filesystem-Native Memory projection: concise <=200-line MEMORY_INDEX.md human+agent overview."""
+        lines: list[str] = [
+            "# dsh-memgraph MEMORY_INDEX",
+            f"- updated_at: {datetime.now(timezone.utc).isoformat(timespec='seconds')}",
+        ]
+        cov = self.get_coverage_summary()
+        lines.append(
+            f"- coverage: events={cov['total_events']}, days={cov['substantive_days']}, "
+            f"projects={cov['projects_count']}, dirs={cov['active_directories']}"
+        )
+
+        prefs = self.list_preferences(limit=8)
+        if prefs:
+            lines.append("\n## Standing Preferences & Constraints")
+            for p in prefs:
+                lines.append(f"- [{p['event_kind']}] {p['summary'][:140]}")
+
+        playbooks = self.list_procedural_playbooks(limit=8)
+        if playbooks:
+            lines.append("\n## Procedural Playbooks (Pitfalls -> Verified Fixes)")
+            for pb in playbooks:
+                lines.append(f"- ({pb['support_count']}x) {pb['summary'][:160]}")
+
+        foresights = self.list_foresight_items(limit=8)
+        if foresights:
+            lines.append("\n## Pending Foresight & Reminders")
+            for fi in foresights:
+                lines.append(f"- [{fi['day'] or 'open'}] {fi['summary'][:150]}")
+
+        projects = self.list_projects()[:10]
+        if projects:
+            lines.append("\n## Tracked Projects & Top Ranked Files")
+            for p in projects:
+                top_ranked = list((p.get("file_ranks") or {}).keys())[:4]
+                hub_str = f" | hubs: {', '.join(top_ranked)}" if top_ranked else ""
+                lines.append(f"- **{p['name']}** (`{p['path']}`): {str(p.get('summary') or '')[:120]}{hub_str}")
+
+        days = [d for d in self.list_days() if d.events][:10]
+        if days:
+            lines.append("\n## Recent Substantive Days")
+            for d in days:
+                titles = "；".join(e.title for e in d.events[:3])
+                lines.append(f"- **{d.day}** ({len(d.events)} events): {titles[:150]}")
+
+        content = "\n".join(lines[:200]) + "\n"
+        out_path = self.config.plugin_data_path / "MEMORY_INDEX.md"
+        if write_to_disk:
+            try:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(content, encoding="utf-8")
+            except OSError:
+                pass
+        return {"path": str(out_path), "line_count": len(content.splitlines()), "content": content}
+
+    def list_mcp_resources(self) -> list[dict[str, Any]]:
+        """Enumerate live MCP Resources for subscription & zero-tool-loop reading."""
+        return [
+            {
+                "uri": "memgraph://memory-index",
+                "name": "MEMORY_INDEX.md",
+                "description": "Concise <=200-line filesystem-native memory index (projects, playbooks, preferences, foresight, recent days).",
+                "mimeType": "text/markdown",
+            },
+            {
+                "uri": "memgraph://workspace/tree",
+                "name": "Workspace Directory Map",
+                "description": "Freshness-checked compact Tree-as-a-Map across all watched workspaces.",
+                "mimeType": "text/plain",
+            },
+            {
+                "uri": "memgraph://preferences",
+                "name": "Standing Preferences & Constraints",
+                "description": "Decay-exempt user preferences and negative constraints.",
+                "mimeType": "application/json",
+            },
+            {
+                "uri": "memgraph://procedural/playbooks",
+                "name": "Procedural Playbooks",
+                "description": "Sleep-Time distilled pitfall -> verified fix skills.",
+                "mimeType": "application/json",
+            },
+            {
+                "uri": "memgraph://foresight/pending",
+                "name": "Pending Foresight Reminders",
+                "description": "EverMemOS open future intentions, TODOs, and commitments.",
+                "mimeType": "application/json",
+            },
+            {
+                "uri": "memgraph://today",
+                "name": "Today's Summary",
+                "description": "Substantive events recorded for today's date.",
+                "mimeType": "application/json",
+            },
+        ]
+
+    def read_mcp_resource(self, uri: str) -> dict[str, Any]:
+        """Read one MCP Resource URI and return MCP `contents` item."""
+        clean = (uri or "").strip()
+        if clean == "memgraph://memory-index":
+            proj = self.export_memory_index_markdown(write_to_disk=False)
+            return {"uri": clean, "mimeType": "text/markdown", "text": proj["content"]}
+        if clean == "memgraph://workspace/tree":
+            tree = self.build_directory_tree(max_depth=3, max_dirs=60, include_files=True, check_drift=True)
+            return {"uri": clean, "mimeType": "text/plain", "text": tree["tree_text"]}
+        if clean == "memgraph://preferences":
+            return {"uri": clean, "mimeType": "application/json", "text": json.dumps(self.list_preferences(limit=30), ensure_ascii=False, indent=2)}
+        if clean == "memgraph://procedural/playbooks":
+            return {"uri": clean, "mimeType": "application/json", "text": json.dumps(self.list_procedural_playbooks(limit=25), ensure_ascii=False, indent=2)}
+        if clean == "memgraph://foresight/pending":
+            return {"uri": clean, "mimeType": "application/json", "text": json.dumps(self.list_foresight_items(limit=25), ensure_ascii=False, indent=2)}
+        if clean == "memgraph://today":
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            ds = self.get_day(today_str)
+            payload = ds.to_dict() if ds else {"day": today_str, "events": [], "overview": f"{today_str} 暂无记录"}
+            return {"uri": clean, "mimeType": "application/json", "text": json.dumps(payload, ensure_ascii=False, indent=2)}
+        raise ValueError(f"Unknown MCP resource URI: {clean}")
 
     def register_watch_root(self, raw_path: str) -> dict[str, Any]:
         """Auto-register a newly observed valid workspace directory into watch_roots if not already covered."""
@@ -737,6 +933,7 @@ class DshMemGraphPlugin:
         *,
         session_id: str | None = None,
         request_id: str | None = None,
+        traceparent: str | None = None,
         cancel_token: CancellationToken | None = None,
         step_delay_ms: int = 0,
     ) -> dict[str, Any]:
@@ -751,6 +948,8 @@ class DshMemGraphPlugin:
                 stage_defs=SYNC_STAGE_DEFS,
                 step_delay_ms=step_delay_ms,
                 session_id=session_id,
+                traceparent=traceparent,
+                otel_attributes={"mcp.method.name": "tools/call", "mcp.tool.name": "memory_sync"},
             )
             hub.register_cancellation(run_id, token, request_id=request_id)
             try:
@@ -822,6 +1021,7 @@ class DshMemGraphPlugin:
                     "graph": stats,
                     "run_id": run_id,
                 }
+                self.export_memory_index_markdown(write_to_disk=True)
                 hub.update_stage(run_id, "s_done", StageState.DONE, summary="全量/增量同步完成")
                 hub.finish_run(
                     run_id,
@@ -934,6 +1134,7 @@ class DshMemGraphPlugin:
         *,
         session_id: str | None = None,
         request_id: str | None = None,
+        traceparent: str | None = None,
         cancel_token: CancellationToken | None = None,
         step_delay_ms: int = 0,
     ) -> ConsolidationReport:
@@ -947,13 +1148,16 @@ class DshMemGraphPlugin:
                 stage_defs=CONSOLIDATE_STAGE_DEFS,
                 step_delay_ms=step_delay_ms,
                 session_id=session_id,
+                traceparent=traceparent,
+                otel_attributes={"mcp.method.name": "tools/call", "mcp.tool.name": "memory_consolidate"},
             )
             hub.register_cancellation(run_id, token, request_id=request_id)
             try:
                 token.raise_if_cancelled("c_trigger", policy="checkpoint_paused")
                 hub.update_stage(run_id, "c_trigger", StageState.RUNNING, summary="启动 L2C 治理管线")
-                hub.update_stage(run_id, "c_trigger", StageState.DONE, summary="准备执行消歧/聚类/衰减")
+                hub.update_stage(run_id, "c_trigger", StageState.DONE, summary="准备执行消歧/聚类/衰减/Sleep-Time")
                 report = self.container.consolidation.run(cancel_token=token)
+                self.export_memory_index_markdown(write_to_disk=True)
                 hub.update_stage(run_id, "c_done", StageState.DONE, summary="图谱治理完成", metrics=report.to_dict())
                 hub.finish_run(run_id, status="done", result_summary=report.to_dict())
                 return report
@@ -980,6 +1184,7 @@ class DshMemGraphPlugin:
         *,
         session_id: str | None = None,
         request_id: str | None = None,
+        traceparent: str | None = None,
         cancel_token: CancellationToken | None = None,
         cwd: str | None = None,
         active_project: str | None = None,
@@ -1011,6 +1216,7 @@ class DshMemGraphPlugin:
             hydrate_context_lines=hydrate_context_lines,
             top_k=top_k,
             force_strategy=parsed_strategy,
+            traceparent=traceparent,
             cancel_token=token,
         )
         hub = self.container.trace_hub
@@ -1020,6 +1226,8 @@ class DshMemGraphPlugin:
             stage_defs=QUERY_STAGE_DEFS,
             step_delay_ms=step_delay_ms,
             session_id=session_id,
+            traceparent=traceparent,
+            otel_attributes={"mcp.method.name": "tools/call", "mcp.tool.name": "memory_query"},
         )
         hub.register_cancellation(run_id, token, request_id=request_id)
         try:
@@ -1032,6 +1240,9 @@ class DshMemGraphPlugin:
                 metrics={"session_id": session_id, "cwd": cwd, "top_k": top_k, "hydrate": hydrate},
             )
             result = self.container.retrieval.query(ctx)
+            run_snap = hub.get_run(run_id)
+            if run_snap and run_snap.get("trace_id"):
+                result.decision.trace_id = str(run_snap["trace_id"])
             # Annotate stale_paths on hits whose referenced absolute paths no longer exist on disk
             for hit in result.hits:
                 stale: list[str] = []
@@ -1325,7 +1536,9 @@ class DshMemGraphPlugin:
         type_priority = {
             "project": 6,
             "workspace": 5,
+            "procedural": 4,
             "community": 4,
+            "foresight": 3,
             "event": 3,
             "day": 2,
             "directory": 1,
@@ -1396,7 +1609,9 @@ class DshMemGraphPlugin:
                     "target": e.target_id,
                     "type": e.edge_type.value,
                     "scope": e.scope.value,
+                    "graph_view": e.graph_view.value if e.graph_view else "semantic",
                     "weight": round(float(e.weight), 3),
+                    "support_count": int(e.support_count or 1),
                     "valid_at": e.valid_at,
                     "invalid_at": e.invalid_at,
                     "is_invalidated": is_inv,

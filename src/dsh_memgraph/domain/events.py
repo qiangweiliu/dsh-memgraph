@@ -60,12 +60,15 @@ class SummarizationDelta:
 
 @dataclass
 class ConsolidationReport:
-    """Summary of an offline L2C Consolidation pass."""
+    """Summary of an offline L2C Consolidation / Sleep-Time Compute pass."""
 
     entities_merged: int = 0
     communities_updated: int = 0
     edges_decayed: int = 0
     edges_archived: int = 0
+    procedural_rules_distilled: int = 0
+    beliefs_reinforced: int = 0
+    events_evolved: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -115,6 +118,10 @@ class ExecutionRunSnapshot:
     pipeline: PipelineKind
     title: str
     session_id: str | None = None
+    trace_id: str | None = None
+    span_id: str | None = None
+    parent_span_id: str | None = None
+    otel_attributes: dict[str, Any] = field(default_factory=dict)
     status: str = "running"         # "running" | "done" | "cancelled" | "error"
     current_stage_id: str | None = None
     started_at: str = ""
@@ -131,6 +138,10 @@ class ExecutionRunSnapshot:
             "pipeline": self.pipeline.value,
             "title": self.title,
             "session_id": self.session_id,
+            "trace_id": self.trace_id,
+            "span_id": self.span_id,
+            "parent_span_id": self.parent_span_id,
+            "otel_attributes": dict(self.otel_attributes),
             "status": self.status,
             "current_stage_id": self.current_stage_id,
             "started_at": self.started_at,

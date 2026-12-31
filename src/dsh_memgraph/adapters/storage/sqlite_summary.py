@@ -93,12 +93,13 @@ class SQLiteSummaryAdapter(SummaryStorePort):
                     """
                     INSERT INTO memory_events (
                         event_id, day, title, summary, occurred_at, importance,
-                        event_kind, source_origin, source_turns, confidence,
-                        decisions_json, pitfalls_json, process_steps_json,
+                        event_kind, memory_layer, source_origin, mem_cube_scope,
+                        source_turns, confidence, support_count, contradict_count,
+                        decisions_json, pitfalls_json, process_steps_json, foresight_json,
                         fact_claims_json, entities_json, related_paths_json,
                         provenance_json, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         ev.event_id,
@@ -108,12 +109,17 @@ class SQLiteSummaryAdapter(SummaryStorePort):
                         ev.occurred_at,
                         ev.importance,
                         ev.event_kind,
+                        ev.memory_layer,
                         ev.source_origin,
+                        ev.mem_cube_scope,
                         ev.source_turns,
                         ev.confidence,
+                        ev.support_count,
+                        ev.contradict_count,
                         json.dumps(ev.decisions, ensure_ascii=False),
                         json.dumps(ev.pitfalls, ensure_ascii=False),
                         json.dumps(ev.process_steps, ensure_ascii=False),
+                        json.dumps(ev.foresight_items, ensure_ascii=False),
                         json.dumps([c.to_dict() for c in ev.fact_claims], ensure_ascii=False),
                         json.dumps(ev.entities, ensure_ascii=False),
                         json.dumps(ev.related_paths, ensure_ascii=False),
@@ -177,12 +183,17 @@ class SQLiteSummaryAdapter(SummaryStorePort):
             occurred_at=row["occurred_at"],
             importance=float(row["importance"]),
             event_kind=str(row["event_kind"]) if "event_kind" in keys else "task",
+            memory_layer=str(row["memory_layer"]) if "memory_layer" in keys else "episodic",
             source_origin=str(row["source_origin"]) if "source_origin" in keys else "user_fact",
+            mem_cube_scope=str(row["mem_cube_scope"]) if "mem_cube_scope" in keys else "global",
             source_turns=int(row["source_turns"]) if "source_turns" in keys else 1,
             confidence=float(row["confidence"]) if "confidence" in keys else 0.8,
+            support_count=int(row["support_count"]) if "support_count" in keys else 1,
+            contradict_count=int(row["contradict_count"]) if "contradict_count" in keys else 0,
             decisions=json.loads(row["decisions_json"]),
             pitfalls=json.loads(row["pitfalls_json"]) if "pitfalls_json" in keys else [],
             process_steps=json.loads(row["process_steps_json"]) if "process_steps_json" in keys else [],
+            foresight_items=json.loads(row["foresight_json"]) if "foresight_json" in keys else [],
             fact_claims=[FactClaim.from_dict(c) for c in json.loads(row["fact_claims_json"])],
             entities=json.loads(row["entities_json"]),
             related_paths=json.loads(row["related_paths_json"]),

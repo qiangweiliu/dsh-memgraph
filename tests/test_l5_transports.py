@@ -41,7 +41,7 @@ class TestL5Transports(unittest.TestCase):
                 mcp = StdioMCPServer(plugin)
                 init_resp = mcp.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
                 assert init_resp is not None
-                self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.2.0")
+                self.assertEqual(init_resp["result"]["serverInfo"]["version"], "0.3.0")
 
                 tools = mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
                 assert tools is not None

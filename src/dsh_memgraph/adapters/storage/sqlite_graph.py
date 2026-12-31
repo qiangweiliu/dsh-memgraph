@@ -12,9 +12,11 @@ from dsh_memgraph.domain.models import (
     CommunitySummary,
     EdgeType,
     GraphNode,
+    GraphView,
     NodeType,
     RelationScope,
     TemporalGraphEdge,
+    default_graph_view_for_edge,
 )
 from dsh_memgraph.domain.ports import GraphStorePort
 
@@ -118,21 +120,24 @@ class SQLiteGraphAdapter(GraphStorePort):
         now = utc_now_iso()
         edge.created_at = edge.created_at or now
         edge.updated_at = now
+        gv = edge.graph_view or default_graph_view_for_edge(edge.edge_type)
         with self._b.write_transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO graph_edges (
-                    edge_id, source_id, target_id, edge_type, scope, weight,
+                    edge_id, source_id, target_id, edge_type, scope, graph_view, weight, support_count,
                     valid_at, invalid_at, created_at, expired_at, supersedes_edge_id,
                     archived, properties_json, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(edge_id) DO UPDATE SET
                     source_id = excluded.source_id,
                     target_id = excluded.target_id,
                     edge_type = excluded.edge_type,
                     scope = excluded.scope,
+                    graph_view = excluded.graph_view,
                     weight = excluded.weight,
+                    support_count = excluded.support_count,
                     valid_at = excluded.valid_at,
                     invalid_at = excluded.invalid_at,
                     expired_at = excluded.expired_at,
@@ -147,7 +152,9 @@ class SQLiteGraphAdapter(GraphStorePort):
                     edge.target_id,
                     edge.edge_type.value,
                     edge.scope.value,
+                    gv.value,
                     edge.weight,
+                    int(edge.support_count or 1),
                     edge.valid_at,
                     edge.invalid_at,
                     edge.created_at,
@@ -347,15 +354,61 @@ class SQLiteGraphAdapter(GraphStorePort):
             updated_at=row["updated_at"],
         )
 
+    def append_event_log(self, op_type: str, entity_id: str, payload: dict[str, Any] | None = None) -> None:
+        now = utc_now_iso()
+        with self._b.write_transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO memory_event_log (ts, op_type, entity_id, payload_json)
+                VALUES (?, ?, ?, ?)
+                """,
+                (now, str(op_type), str(entity_id), json.dumps(payload or {}, ensure_ascii=False)),
+            )
+            conn.execute(
+                """
+                DELETE FROM memory_event_log
+                WHERE seq_id NOT IN (
+                    SELECT seq_id FROM memory_event_log ORDER BY seq_id DESC LIMIT 1000
+                )
+                """
+            )
+
+    def list_event_log(self, limit: int = 50) -> list[dict[str, Any]]:
+        lim = max(1, min(500, int(limit)))
+        with self._b.lock:
+            rows = self._b.conn.execute(
+                "SELECT * FROM memory_event_log ORDER BY seq_id DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+            return [
+                {
+                    "seq_id": int(r["seq_id"]),
+                    "ts": r["ts"],
+                    "op_type": r["op_type"],
+                    "entity_id": r["entity_id"],
+                    "payload": json.loads(r["payload_json"] or "{}"),
+                }
+                for r in rows
+            ]
+
     @staticmethod
     def _row_to_edge(row: sqlite3.Row) -> TemporalGraphEdge:
+        keys = set(row.keys())
+        et = EdgeType(row["edge_type"])
+        raw_view = row["graph_view"] if "graph_view" in keys and row["graph_view"] else None
+        try:
+            gv = GraphView(raw_view) if raw_view else default_graph_view_for_edge(et)
+        except ValueError:
+            gv = default_graph_view_for_edge(et)
         return TemporalGraphEdge(
             edge_id=row["edge_id"],
             source_id=row["source_id"],
             target_id=row["target_id"],
-            edge_type=EdgeType(row["edge_type"]),
+            edge_type=et,
             scope=RelationScope(row["scope"]),
+            graph_view=gv,
             weight=float(row["weight"]),
+            support_count=int(row["support_count"] or 1) if "support_count" in keys else 1,
             valid_at=row["valid_at"],
             invalid_at=row["invalid_at"],
             created_at=row["created_at"],

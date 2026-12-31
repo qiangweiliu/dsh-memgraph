@@ -19,6 +19,8 @@ class NodeType(str, Enum):
     EVENT = "event"
     ENTITY = "entity"
     COMMUNITY = "community"
+    PROCEDURAL = "procedural"            # Distilled pitfall -> root-cause -> fix playbook
+    FORESIGHT = "foresight"              # EverMemOS pending future intent / commitment
 
 
 class EdgeType(str, Enum):
@@ -30,6 +32,37 @@ class EdgeType(str, Enum):
     FACT_CLAIM = "FACT_CLAIM"            # Subject (Project/Entity) -> Object (Entity) with bi-temporal bounds
     RELATES_TO = "RELATES_TO"            # Event <-> Event or Project <-> Project
     IN_COMMUNITY = "IN_COMMUNITY"        # Event / Entity -> Community
+    CAUSED_BY = "CAUSED_BY"              # MAGMA causal: Pitfall/Playbook -> Cause Event/Entity
+    RESOLVED_BY = "RESOLVED_BY"          # MAGMA causal + A-MEM evolution: Pitfall Event -> Fix Event/Playbook
+    IMPORTS = "IMPORTS"                  # Repo Map: Directory/Project dependency link
+    FOLLOWS_UP = "FOLLOWS_UP"            # EverMemOS Foresight: Event -> Future Intent / Reminder
+
+
+class MemoryLayer(str, Enum):
+    """Cognitive memory taxonomy separating experiences, beliefs, and reusable playbooks."""
+
+    EPISODIC = "episodic"
+    SEMANTIC = "semantic"
+    PROCEDURAL = "procedural"
+
+
+class GraphView(str, Enum):
+    """MAGMA orthogonal relational graph views preventing cross-dimension diffusion bleed."""
+
+    SPATIAL = "spatial"
+    TEMPORAL = "temporal"
+    CAUSAL = "causal"
+    SEMANTIC = "semantic"
+
+
+def default_graph_view_for_edge(edge_type: EdgeType) -> GraphView:
+    if edge_type in {EdgeType.PARENT_OF, EdgeType.BELONGS_TO, EdgeType.INVOLVES_DIR, EdgeType.IMPORTS}:
+        return GraphView.SPATIAL
+    if edge_type == EdgeType.OCCURRED_ON:
+        return GraphView.TEMPORAL
+    if edge_type in {EdgeType.CAUSED_BY, EdgeType.RESOLVED_BY}:
+        return GraphView.CAUSAL
+    return GraphView.SEMANTIC
 
 
 class RelationScope(str, Enum):
@@ -160,12 +193,17 @@ class MemoryEvent:
     occurred_at: str            # ISO-8601 real-world event timestamp
     importance: float = 0.7
     event_kind: str = "task"    # "task" | "decision" | "discussion" | "preference" | "constraint"
-    source_origin: str = "user_fact"  # "user_fact" | "tool_log" | "agent_output"
+    memory_layer: str = "episodic"    # "episodic" | "semantic" | "procedural"
+    source_origin: str = "user_fact"  # "user_fact" | "tool_log" | "agent_output" | "workspace_activity"
+    mem_cube_scope: str = "global"    # MemOS MemCube scope: "user" | "project" | "global"
     source_turns: int = 1
     confidence: float = 0.8
+    support_count: int = 1
+    contradict_count: int = 0
     decisions: list[str] = field(default_factory=list)
     pitfalls: list[str] = field(default_factory=list)
     process_steps: list[str] = field(default_factory=list)
+    foresight_items: list[str] = field(default_factory=list)
     fact_claims: list[FactClaim] = field(default_factory=list)
     entities: list[str] = field(default_factory=list)
     related_paths: list[str] = field(default_factory=list)
@@ -182,12 +220,17 @@ class MemoryEvent:
             "occurred_at": self.occurred_at,
             "importance": self.importance,
             "event_kind": self.event_kind,
+            "memory_layer": self.memory_layer,
             "source_origin": self.source_origin,
+            "mem_cube_scope": self.mem_cube_scope,
             "source_turns": self.source_turns,
             "confidence": self.confidence,
+            "support_count": self.support_count,
+            "contradict_count": self.contradict_count,
             "decisions": list(self.decisions),
             "pitfalls": list(self.pitfalls),
             "process_steps": list(self.process_steps),
+            "foresight_items": list(self.foresight_items),
             "fact_claims": [c.to_dict() for c in self.fact_claims],
             "entities": list(self.entities),
             "related_paths": list(self.related_paths),
@@ -206,12 +249,17 @@ class MemoryEvent:
             occurred_at=str(data.get("occurred_at") or f"{data['day']}T00:00:00"),
             importance=float(data.get("importance", 0.7)),
             event_kind=str(data.get("event_kind", "task")),
+            memory_layer=str(data.get("memory_layer", "episodic")),
             source_origin=str(data.get("source_origin", "user_fact")),
+            mem_cube_scope=str(data.get("mem_cube_scope", "global")),
             source_turns=int(data.get("source_turns", 1)),
             confidence=float(data.get("confidence", 0.8)),
+            support_count=int(data.get("support_count", 1)),
+            contradict_count=int(data.get("contradict_count", 0)),
             decisions=list(data.get("decisions", [])),
             pitfalls=list(data.get("pitfalls", [])),
             process_steps=list(data.get("process_steps", [])),
+            foresight_items=list(data.get("foresight_items", [])),
             fact_claims=[FactClaim.from_dict(c) for c in data.get("fact_claims", [])],
             entities=list(data.get("entities", [])),
             related_paths=list(data.get("related_paths", [])),
@@ -265,6 +313,8 @@ class DirectoryNode:
     project_summary: str = ""
     sample_files: list[str] = field(default_factory=list)
     file_briefs: dict[str, str] = field(default_factory=dict)
+    file_ranks: dict[str, float] = field(default_factory=dict)
+    scoped_rules: list[str] = field(default_factory=list)
     role_tag: str = ""
     dir_mtime_ns: int = 0
     content_fingerprint: str = ""
@@ -347,7 +397,9 @@ class TemporalGraphEdge:
     target_id: str
     edge_type: EdgeType
     scope: RelationScope = RelationScope.GLOBAL
+    graph_view: GraphView | None = None
     weight: float = 1.0
+    support_count: int = 1
     valid_at: str | None = None           # When fact became true in real world
     invalid_at: str | None = None         # When fact stopped being true (None => currently valid)
     created_at: str = ""                  # Transaction time when ingested
@@ -356,6 +408,12 @@ class TemporalGraphEdge:
     archived: bool = False
     properties: dict[str, Any] = field(default_factory=dict)
     updated_at: str = ""
+
+    def __post_init__(self) -> None:
+        if self.graph_view is None:
+            self.graph_view = default_graph_view_for_edge(self.edge_type)
+        elif isinstance(self.graph_view, str):
+            self.graph_view = GraphView(self.graph_view)
 
     @property
     def claim_predicate(self) -> str | None:
@@ -437,6 +495,7 @@ class QueryContext:
     hydrate_context_lines: int = 3
     top_k: int = 8
     force_strategy: QueryStrategy | None = None
+    traceparent: str | None = None
     cancel_token: CancellationToken | None = field(default=None, repr=False, compare=False)
 
 
@@ -469,6 +528,12 @@ class ArbitrationDecision:
     include_invalidated: bool = False
     escalated_to_global: bool = False
     arms_used: list[str] = field(default_factory=list)
+    active_views: list[str] = field(
+        default_factory=lambda: ["spatial", "temporal", "causal", "semantic"]
+    )
+    token_budget: int = 1800
+    crag_verdict: str = "correct"        # "correct" | "ambiguous" | "incorrect"
+    trace_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -499,6 +564,7 @@ class RetrievalHit:
     day: str | None = None
     occurred_at: str | None = None
     event_kind: str | None = None
+    memory_layer: str | None = None
     source_origin: str | None = None
     source_turns: int | None = None
     confidence: float | None = None
@@ -506,6 +572,7 @@ class RetrievalHit:
     decisions: list[str] = field(default_factory=list)
     pitfalls: list[str] = field(default_factory=list)
     process_steps: list[str] = field(default_factory=list)
+    foresight_items: list[str] = field(default_factory=list)
     related_paths: list[str] = field(default_factory=list)
     stale_paths: list[str] = field(default_factory=list)
     related_nodes: list[dict[str, Any]] = field(default_factory=list)
@@ -523,6 +590,7 @@ class RetrievalHit:
             "day": self.day,
             "occurred_at": self.occurred_at,
             "event_kind": self.event_kind,
+            "memory_layer": self.memory_layer,
             "source_origin": self.source_origin,
             "source_turns": self.source_turns,
             "confidence": self.confidence,
@@ -530,6 +598,7 @@ class RetrievalHit:
             "decisions": list(self.decisions),
             "pitfalls": list(self.pitfalls),
             "process_steps": list(self.process_steps),
+            "foresight_items": list(self.foresight_items),
             "related_paths": list(self.related_paths),
             "stale_paths": list(self.stale_paths),
             "related_nodes": list(self.related_nodes),

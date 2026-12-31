@@ -448,6 +448,11 @@ export function evaluateFastPathTier(
     return { tier: 'llm_judge', reason: 'macro_retrospective', topScore, detectedDays, hits, eventHits };
   }
 
+  // Tier 0: CRAG post-retrieval quality gate — suppress noisy injection when hits are judged incorrect
+  if (decision.crag_verdict === 'incorrect' && detectedDays.length === 0) {
+    return { tier: 'skip', reason: 'crag_incorrect_suppressed', topScore, detectedDays, hits, eventHits };
+  }
+
   // Tier 1: Explicit temporal window (day / weekday / month) -> instant grounded fast-path (0 auxiliary LLM calls)
   if (detectedDays.length > 0) {
     return { tier: 'fast_inject', reason: 'explicit_time_window', topScore, detectedDays, hits, eventHits };
@@ -592,7 +597,10 @@ export function formatFastOverviewMemoryBlock({
   return lines.join('\n');
 }
 
-export function formatFastPathMemoryBlock(queryRes, { preferences = [], coverage = null } = {}) {
+export function formatFastPathMemoryBlock(
+  queryRes,
+  { preferences = [], scopedRules = [], procedural = [], foresight = [], coverage = null } = {},
+) {
   const decision = queryRes?.decision || {};
   const detectedDays = Array.isArray(decision.detected_days) ? decision.detected_days : [];
   const hits = (Array.isArray(queryRes?.hits) ? queryRes.hits : []).filter(
@@ -658,16 +666,44 @@ export function formatFastPathMemoryBlock(queryRes, { preferences = [], coverage
     .slice(0, 4)
     .map((p) => String(p?.summary || p?.title || p || '').trim())
     .filter(Boolean);
+  const ruleLines = (Array.isArray(scopedRules) ? scopedRules : [])
+    .slice(0, 4)
+    .map((r) => String(r || '').trim())
+    .filter(Boolean);
+  const procLines = (Array.isArray(procedural) ? procedural : [])
+    .slice(0, 3)
+    .map((p) => String(p?.summary || p?.title || '').trim())
+    .filter(Boolean);
+  const foresightLines = (Array.isArray(foresight) ? foresight : [])
+    .slice(0, 3)
+    .map((f) => String(f?.summary || f?.label || '').trim())
+    .filter(Boolean);
 
   const status = detectedDays.length > 0 ? 'grounded_time_window' : 'grounded_topic';
+  const viewsAttr = Array.isArray(decision.active_views) && decision.active_views.length
+    ? ` views="${decision.active_views.join(',')}"`
+    : '';
+  const cragAttr = decision.crag_verdict ? ` crag="${decision.crag_verdict}"` : '';
   const lines = [
-    `<dsh-memgraph-memory status="${status}" mode="fast_path"${winLabel ? ` window="${winLabel}"` : ''}>`,
+    `<dsh-memgraph-memory status="${status}" mode="fast_path"${winLabel ? ` window="${winLabel}"` : ''}${viewsAttr}${cragAttr}>`,
     '[参考边界] 以下为本机知识图谱直出命中的事件级历史摘录（已按来源物理分离）。',
     ANTI_REDUNDANT_TOOL_NOTE,
   ];
+  if (ruleLines.length > 0) {
+    lines.push('\n### 当前目录作用域约定（Scoped Rules）');
+    ruleLines.forEach((r) => lines.push(`- ${r}`));
+  }
   if (prefLines.length > 0) {
     lines.push('\n### 长期偏好');
     prefLines.forEach((p) => lines.push(`- ${p}`));
+  }
+  if (procLines.length > 0) {
+    lines.push('\n### 历史避坑经验（Procedural Playbooks）');
+    procLines.forEach((p) => lines.push(`- ${p}`));
+  }
+  if (foresightLines.length > 0) {
+    lines.push('\n### 未闭环待办提醒（Foresight）');
+    foresightLines.forEach((f) => lines.push(`- ${f}`));
   }
   if (factHits.length > 0) {
     lines.push('\n### 用户真实记录（User Facts & Tool Evidence）');
@@ -1463,6 +1499,7 @@ export function apply(ctx, config = {}) {
           DSH_MEMGRAPH_DEFAULT_DATA_DIR: DEFAULT_PLUGIN_DATA_DIR,
           DSH_MEMGRAPH_LOCAL_EMBEDDING: '1',
           DSH_MEMGRAPH_GIT_ACTIVITY: '1',
+          DSH_MEMGRAPH_IDLE_SLEEP_SECONDS: '120',
         };
         if (portNum) {
           childEnv.DSH_MEMGRAPH_LLM_ENABLED = '1';
@@ -1595,6 +1632,13 @@ export function apply(ctx, config = {}) {
       '/directories/tree',
       '/directories/check-drift',
       '/preferences',
+      '/procedural',
+      '/foresight',
+      '/memory-index',
+      '/event-log',
+      '/resources',
+      '/resources/read',
+      '/sleep-consolidate',
       '/recall-audit',
       '/bundle/export',
       '/bundle/import',
@@ -1994,6 +2038,9 @@ export function apply(ctx, config = {}) {
                 let projectsList = [];
                 let workspaceDirectories = [];
                 let preferencesList = [];
+                let proceduralList = [];
+                let foresightList = [];
+                let scopedRulesList = [];
                 let coverage = null;
 
                 const pushResp = await callDaemonJson(daemonUrl, 'POST', '/push-context', {
@@ -2017,6 +2064,9 @@ export function apply(ctx, config = {}) {
                   projectsList = pushResp.data.projects || [];
                   workspaceDirectories = pushResp.data.workspace_directories || [];
                   preferencesList = pushResp.data.preferences || [];
+                  proceduralList = pushResp.data.procedural || [];
+                  foresightList = pushResp.data.foresight || [];
+                  scopedRulesList = pushResp.data.scoped_rules || [];
                   coverage = pushResp.data.coverage || null;
                 } else {
                   const qResp = await callDaemonJson(daemonUrl, 'POST', '/query', {
@@ -2066,6 +2116,9 @@ export function apply(ctx, config = {}) {
                 } else if (fastEval.tier === 'fast_inject') {
                   memoryBlock = formatFastPathMemoryBlock(queryRes, {
                     preferences: preferencesList,
+                    scopedRules: scopedRulesList,
+                    procedural: proceduralList,
+                    foresight: foresightList,
                     coverage,
                   });
                 } else {

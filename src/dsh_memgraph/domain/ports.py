@@ -229,8 +229,17 @@ class GraphStorePort(ABC):
         """Redirect incident edges from duplicate_id onto canonical_id and delete duplicate_id."""
 
     @abstractmethod
+    @abstractmethod
     def get_stats(self) -> dict[str, Any]:
         ...
+
+    def list_event_log(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Optional append-only Event-Sourced projection log reader."""
+        return []
+
+    def append_event_log(self, op_type: str, entity_id: str, payload: dict[str, Any] | None = None) -> None:
+        """Optional append-only Event-Sourced mutation log writer."""
+        return None
 
 
 class SearchIndexPort(ABC):
@@ -277,6 +286,14 @@ class SearchIndexPort(ABC):
     @abstractmethod
     def has_vectors(self) -> bool:
         ...
+
+    def rerank_late_interaction(
+        self,
+        query: str,
+        candidate_ids: list[str],
+    ) -> dict[str, float]:
+        """Optional token-level Late Interaction (MaxSim) reranking score in [0, 1]."""
+        return {}
 
 
 class LLMPort(ABC):

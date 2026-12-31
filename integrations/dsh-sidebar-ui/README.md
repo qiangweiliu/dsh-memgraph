@@ -1,29 +1,39 @@
-# `@dsh-memgraph/dsh-sidebar-ui`
+# `@dsh-memgraph/dsh-sidebar-ui` (v0.3.0)
 
-DeepSeek Harness（`dsh`）客户端侧边栏按钮与实时执行流程 UI 桥接插件。
+DeepSeek Harness（`dsh`）原生插件包：内置完整纯 Python 标准库图谱引擎（`py_src/dsh_memgraph`），提供 **全局记忆自动注入、11 个原生记忆与目录工具、37 个同源代理路由、实时执行流 UI 与 3D 赛博全息知识图谱侧栏面板**，支持 **100% 离线零依赖安装运行**。
 
-## 功能
+## 核心能力
 
-1. 在 DSH 左侧边栏（`sidebar.panellist.actions`）注册 **「记忆图谱流程」** 图标按钮，并订阅 `dsh-memgraph serve` 的 `/events` SSE 实时流驱动徽章状态（执行中蓝光脉冲 / 完成绿点 / 异常红点）。
-2. 点击按钮默认弹出居中悬浮模态框（Modal）展示实时执行流程图，支持 **一键切换停靠到 DSH 右侧边栏**（调用 `ctx.sidebarRight.openTab('browser', ...)` 或回退至内置 `memgraph-flow` Tab）。
-3. 弹窗/停靠栏内直接展示三条完整链路（`Query 裁决流`、`Sync 构图流`、`Consolidate 治理流`），实时标亮当前执行阶段与耗时，并内置调试操作台与历史回放。
+1. **零手动依赖自包含运行时**：
+   - 自动发现并复用 DSH 内置 Python（或系统 Python 3.10+）拉起本地共享守护进程 `127.0.0.1:18765`；
+   - 自动桥接 DSH 内置 Node v24 原生 `zlib.zstdDecompressSync` 解压 `.jsonl.zstd` 会话日志（无需安装 `zstandard`）；
+   - 默认开启 120 秒空闲 **Sleep-Time Compute**（自动后台提炼避坑经验与演化历史事件）。
+2. **3-Tier 自适应 Fast-Path 注入 + CRAG 噪音抑制**：
+   - 在 `llm/stream` 拦截层对所有模式（含聊天模式/标准模式）生效，同轮冻结注入块以保护主模型 Prompt Cache；
+   - 遵循 **CRAG 三态门控**（`incorrect` 静默抑制注入）、**单一无冲突冷启动工作区策略**（内联展示项目摘要与 `file_briefs` 文件头微摘要），并分区展示 `Scoped Rules`（目录级 `AGENTS.md`/`CLAUDE.md` 约定）、`Procedural Playbooks`（历史避坑经验）与 `Foresight`（未闭环待办）。
+3. **11 个原生 DSH Agent 工具**：
+   - 记忆检索与治理：`memory_query`、`memory_detail`、`memory_days`、`memory_sync`、`memory_consolidate`、`memory_graph_stats`、`memory_recall_audit`、`memory_bundle_sync`
+   - 工作区目录定位与新鲜度校验：`memory_projects`、`memory_locate_dir`、`memory_dir_tree`
+4. **左侧边栏按钮 + 实时执行流 & 3D 全息知识图谱 UI**：
+   - 在 `sidebar.panellist.actions` 注册带实时 SSE 状态徽章的 **「记忆图谱」** 按钮；
+   - 点击默认弹出悬浮模态框（Modal），支持一键切换停靠到 DSH 右侧栏；
+   - 顶部一键切换 **实时执行流程图（Query / Sync / Consolidate 含 Sleep-Time 阶段）** 与 **3D 赛博全息网格知识图谱**（100% 离线、零外链 CDN）。
 
-## 快速使用
+## 100% 离线安装
 
-### 1. 启动本地 Python Daemon（提供实时 UI + SSE）
+从 Release 下载 `dsh-sidebar-ui-0.3.0.tgz` 后，执行一条命令并重启 DeepSeek Harness Desktop 即可：
 
-```bash
-dsh-memgraph --config dsh-memgraph.config.json serve --host 127.0.0.1 --port 18765
+```powershell
+dsh.cmd plugin --profile desktop add ./dsh-sidebar-ui-0.3.0.tgz
 ```
 
-此时可直接浏览器访问 `http://127.0.0.1:18765/ui` 预览交互式实时执行流程图。
+## 本地源码联调（开发者）
 
-### 2. 构建并挂载到 DSH Profile
-
-```bash
-cd integrations/dsh-sidebar-ui
-npm install
-npm run build
+```powershell
+dsh.cmd plugin --profile desktop add "link:C:\path\to\dsh-memgraph\integrations\dsh-sidebar-ui"
 ```
 
-然后参考 [cordis.patch.example.yml](cordis.patch.example.yml) 将 `@dsh-memgraph/dsh-sidebar-ui` 加入 `$DSH_HOME/profiles/<profile>/cordis.patch.yml`。
+可通过环境变量自定义：
+- `DSH_MEMGRAPH_DAEMON_URL`：默认 `http://127.0.0.1:18765`
+- `DSH_MEMGRAPH_PYTHON`：显式指定 Python 可执行文件路径
+- `DSH_MEMGRAPH_IDLE_SLEEP_SECONDS`：空闲 Sleep-Time 巩固间隔秒数（默认 `120`，设为 `0` 关闭）

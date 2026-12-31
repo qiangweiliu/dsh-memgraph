@@ -26,10 +26,11 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
                     dir_id, path, name, parent_path, root_path,
                     is_project, project_root, project_markers_json,
                     project_summary, sample_files_json, file_briefs_json,
+                    file_ranks_json, scoped_rules_json,
                     role_tag, dir_mtime_ns, content_fingerprint,
                     depth, inode, exists_flag, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(dir_id) DO UPDATE SET
                     path = excluded.path,
                     name = excluded.name,
@@ -41,6 +42,8 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
                     project_summary = excluded.project_summary,
                     sample_files_json = excluded.sample_files_json,
                     file_briefs_json = excluded.file_briefs_json,
+                    file_ranks_json = excluded.file_ranks_json,
+                    scoped_rules_json = excluded.scoped_rules_json,
                     role_tag = excluded.role_tag,
                     dir_mtime_ns = excluded.dir_mtime_ns,
                     content_fingerprint = excluded.content_fingerprint,
@@ -61,6 +64,8 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
                     node.project_summary or "",
                     json.dumps(node.sample_files or [], ensure_ascii=False),
                     json.dumps(node.file_briefs or {}, ensure_ascii=False),
+                    json.dumps(node.file_ranks or {}, ensure_ascii=False),
+                    json.dumps(node.scoped_rules or [], ensure_ascii=False),
                     node.role_tag or "",
                     int(node.dir_mtime_ns or 0),
                     node.content_fingerprint or "",
@@ -160,6 +165,17 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
             file_briefs = {str(k): str(v) for k, v in parsed_briefs.items()} if isinstance(parsed_briefs, dict) else {}
         except Exception:
             file_briefs = {}
+        raw_ranks = row["file_ranks_json"] if "file_ranks_json" in keys else "{}"
+        try:
+            parsed_ranks = json.loads(raw_ranks or "{}")
+            file_ranks = {str(k): float(v) for k, v in parsed_ranks.items()} if isinstance(parsed_ranks, dict) else {}
+        except Exception:
+            file_ranks = {}
+        raw_rules = row["scoped_rules_json"] if "scoped_rules_json" in keys else "[]"
+        try:
+            scoped_rules = [str(x) for x in json.loads(raw_rules or "[]")]
+        except Exception:
+            scoped_rules = []
         return DirectoryNode(
             dir_id=row["dir_id"],
             path=row["path"],
@@ -172,6 +188,8 @@ class SQLiteDirectoryAdapter(DirectoryStorePort):
             project_summary=str(row["project_summary"] or "") if "project_summary" in keys else "",
             sample_files=sample_files,
             file_briefs=file_briefs,
+            file_ranks=file_ranks,
+            scoped_rules=scoped_rules,
             role_tag=str(row["role_tag"] or "") if "role_tag" in keys else "",
             dir_mtime_ns=int(row["dir_mtime_ns"] or 0) if "dir_mtime_ns" in keys else 0,
             content_fingerprint=str(row["content_fingerprint"] or "") if "content_fingerprint" in keys else "",

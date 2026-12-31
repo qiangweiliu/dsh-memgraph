@@ -32,6 +32,44 @@ LOCAL_CUES = (
     "this project", "current project", "current directory", "this repo", "here", "local",
 )
 
+CAUSAL_CUES = (
+    "报错", "失败", "为什么", "根因", "原因", "踩坑", "避坑", "修复", "怎么修", "异常", "超时", "不生效", "解决",
+    "bug", "error", "failed", "why", "root cause", "fix", "fixed", "workaround", "pitfall", "crash", "timeout",
+)
+
+SPATIAL_CUES = (
+    "目录", "文件", "路径", "在哪", "哪里", "代码", "模块", "架构", "结构", "入口", "依赖",
+    "directory", "folder", "file", "path", "where", "locate", "tree", "structure", "module",
+)
+
+
+def select_active_views(query: str, detected_days: list[str]) -> list[str]:
+    """MAGMA policy-guided orthogonal view selection based on query intent."""
+    q_low = (query or "").lower()
+    has_causal = any(c in q_low for c in CAUSAL_CUES)
+    has_spatial = any(c in q_low for c in SPATIAL_CUES)
+    has_temporal = bool(detected_days) or any(c in q_low for c in TEMPORAL_CUES)
+
+    if has_causal and not has_temporal:
+        return ["causal", "spatial", "semantic"]
+    if has_spatial and not has_temporal and not has_causal:
+        return ["spatial", "semantic"]
+    if has_temporal and not has_causal and not has_spatial:
+        return ["temporal", "semantic"]
+    return ["spatial", "temporal", "causal", "semantic"]
+
+
+def estimate_token_budget(query: str, strategy: QueryStrategy, detected_days: list[str]) -> int:
+    """SimpleMem intent-aware context token budget allocation."""
+    q_low = (query or "").lower()
+    if any(k in q_low for k in ("所有", "全部", "汇总", "盘点", "回顾", "做过什么", "all projects", "overview")):
+        return 2600
+    if strategy == QueryStrategy.LOCAL and not detected_days:
+        return 1400
+    if len(detected_days) == 1:
+        return 1600
+    return 1800
+
 
 class TwoStageArbiter:
     """Produces a transparent QueryPlan choosing LOCAL, GLOBAL, or HYBRID_ESCALATE."""
@@ -41,6 +79,7 @@ class TwoStageArbiter:
         self.llm = llm
 
     def plan(self, ctx: QueryContext, resolved: ResolvedContext) -> QueryPlan:
+        views = select_active_views(resolved.query, resolved.detected_days)
         if ctx.force_strategy is not None:
             decision = ArbitrationDecision(
                 strategy=ctx.force_strategy,
@@ -52,6 +91,8 @@ class TwoStageArbiter:
                 detected_days=resolved.detected_days,
                 as_of=resolved.as_of,
                 include_invalidated=resolved.include_invalidated,
+                active_views=views,
+                token_budget=estimate_token_budget(resolved.query, ctx.force_strategy, resolved.detected_days),
             )
             return QueryPlan(
                 decision=decision,
@@ -71,6 +112,8 @@ class TwoStageArbiter:
             if refined is not None:
                 decision = refined
 
+        decision.active_views = views
+        decision.token_budget = estimate_token_budget(resolved.query, decision.strategy, resolved.detected_days)
         return QueryPlan(
             decision=decision,
             top_k=ctx.top_k,

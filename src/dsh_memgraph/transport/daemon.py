@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -36,13 +38,54 @@ class LocalHTTPDaemon:
         plugin: DshMemGraphPlugin,
         host: str | None = None,
         port: int | None = None,
+        idle_sleep_seconds: float | None = None,
     ) -> None:
         self.plugin = plugin
         self.host = host or plugin.config.daemon.host
         self.port = port if port is not None else plugin.config.daemon.port
+        env_idle = os.environ.get("DSH_MEMGRAPH_IDLE_SLEEP_SECONDS")
+        if idle_sleep_seconds is not None:
+            self.idle_sleep_seconds = max(0.0, float(idle_sleep_seconds))
+        elif env_idle:
+            try:
+                self.idle_sleep_seconds = max(0.0, float(env_idle))
+            except ValueError:
+                self.idle_sleep_seconds = 0.0
+        else:
+            self.idle_sleep_seconds = 0.0
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._sleep_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._activity_lock = threading.Lock()
+        self._last_activity_mono = time.monotonic()
+        self._needs_sleep_pass = False
+
+    def _touch_activity(self, *, mark_dirty: bool = False) -> None:
+        with self._activity_lock:
+            self._last_activity_mono = time.monotonic()
+            if mark_dirty:
+                self._needs_sleep_pass = True
+
+    def _sleep_worker(self) -> None:
+        poll = max(0.2, min(5.0, self.idle_sleep_seconds / 3.0))
+        while not self._stop_event.wait(poll):
+            with self._activity_lock:
+                should_run = (
+                    self._needs_sleep_pass
+                    and (time.monotonic() - self._last_activity_mono) >= self.idle_sleep_seconds
+                )
+            if not should_run:
+                continue
+            status = self.plugin.get_execution_status()
+            if status.get("busy"):
+                continue
+            with self._activity_lock:
+                self._needs_sleep_pass = False
+            try:
+                self.plugin.consolidate(session_id="sleep-time-worker")
+            except Exception:
+                pass
 
     @property
     def address(self) -> tuple[str, int]:
@@ -53,6 +96,7 @@ class LocalHTTPDaemon:
 
     def start(self, background: bool = False) -> tuple[str, int]:
         plugin = self.plugin
+        daemon_ref = self
         stop_event = self._stop_event
         stop_event.clear()
 
@@ -65,7 +109,7 @@ class LocalHTTPDaemon:
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header(
                     "Access-Control-Allow-Headers",
-                    "Content-Type, X-DSH-Session-Id, Mcp-Session-Id, X-Request-Id",
+                    "Content-Type, X-DSH-Session-Id, Mcp-Session-Id, X-Request-Id, traceparent",
                 )
 
             def _extract_request_id(
@@ -159,7 +203,7 @@ class LocalHTTPDaemon:
                             ),
                         )
                     elif parsed.path == "/health":
-                        self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.2.6"})
+                        self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.3.0"})
                     elif parsed.path == "/settings":
                         self._send_json(HTTPStatus.OK, plugin.get_settings())
                     elif parsed.path == "/token-usage":
@@ -212,6 +256,22 @@ class LocalHTTPDaemon:
                         )
                     elif parsed.path == "/preferences":
                         self._send_json(HTTPStatus.OK, {"preferences": plugin.list_preferences()})
+                    elif parsed.path == "/procedural":
+                        limit = int(qs.get("limit", ["20"])[0])
+                        self._send_json(HTTPStatus.OK, {"playbooks": plugin.list_procedural_playbooks(limit=limit)})
+                    elif parsed.path == "/foresight":
+                        limit = int(qs.get("limit", ["20"])[0])
+                        self._send_json(HTTPStatus.OK, {"foresight": plugin.list_foresight_items(limit=limit)})
+                    elif parsed.path == "/memory-index":
+                        self._send_json(HTTPStatus.OK, plugin.export_memory_index_markdown(write_to_disk=False))
+                    elif parsed.path == "/event-log":
+                        limit = int(qs.get("limit", ["50"])[0])
+                        self._send_json(HTTPStatus.OK, {"events": plugin.list_event_log(limit=limit)})
+                    elif parsed.path == "/resources":
+                        self._send_json(HTTPStatus.OK, {"resources": plugin.list_mcp_resources()})
+                    elif parsed.path == "/resources/read":
+                        uri = qs.get("uri", [""])[0]
+                        self._send_json(HTTPStatus.OK, plugin.read_mcp_resource(uri))
                     elif parsed.path == "/recall-audit":
                         limit = int(qs.get("limit", ["30"])[0])
                         self._send_json(HTTPStatus.OK, {"audit": plugin.list_recall_audit(limit=limit)})
@@ -295,6 +355,11 @@ class LocalHTTPDaemon:
                     body = self._read_json()
                     session_id = self._extract_session_id(qs, body)
                     request_id = self._extract_request_id(qs, body)
+                    traceparent = (
+                        self.headers.get("traceparent")
+                        or self.headers.get("Traceparent")
+                        or body.get("traceparent")
+                    )
                     step_delay_ms = int(body.get("step_delay_ms", 0))
 
                     if parsed.path == "/cancel":
@@ -312,22 +377,25 @@ class LocalHTTPDaemon:
 
                     token = CancellationToken()
                     if parsed.path == "/sync":
+                        daemon_ref._touch_activity(mark_dirty=True)
                         self._send_json(
                             HTTPStatus.OK,
                             plugin.sync(
                                 force=bool(body.get("force", False)),
                                 session_id=session_id,
                                 request_id=request_id,
+                                traceparent=traceparent,
                                 cancel_token=token,
                                 step_delay_ms=step_delay_ms,
                             ),
                         )
-                    elif parsed.path == "/consolidate":
+                    elif parsed.path in {"/consolidate", "/sleep-consolidate"}:
                         self._send_json(
                             HTTPStatus.OK,
                             plugin.consolidate(
                                 session_id=session_id,
                                 request_id=request_id,
+                                traceparent=traceparent,
                                 cancel_token=token,
                                 step_delay_ms=step_delay_ms,
                             ).to_dict(),
@@ -371,11 +439,13 @@ class LocalHTTPDaemon:
                             raise ValueError("Provide either 'path' or 'bundle' JSON object")
                         self._send_json(HTTPStatus.OK, res)
                     elif parsed.path == "/push-context":
+                        daemon_ref._touch_activity(mark_dirty=False)
                         drift = plugin.ensure_directory_freshness(ttl_seconds=5.0)
                         res = plugin.query(
                             query=str(body["query"]),
                             session_id=session_id,
                             request_id=request_id,
+                            traceparent=traceparent,
                             cancel_token=token,
                             cwd=body.get("cwd"),
                             active_project=body.get("active_project"),
@@ -443,6 +513,9 @@ class LocalHTTPDaemon:
                                 "projects": plugin.list_projects()[:12],
                                 "workspace_directories": plugin.list_workspace_directories()[:12],
                                 "preferences": plugin.list_preferences()[:12],
+                                "procedural": plugin.list_procedural_playbooks(limit=6),
+                                "foresight": plugin.list_foresight_items(limit=6),
+                                "scoped_rules": plugin.get_scoped_rules_for_cwd(body.get("cwd")),
                                 "coverage": coverage,
                                 "drift": drift,
                             },
@@ -452,6 +525,7 @@ class LocalHTTPDaemon:
                             query=str(body["query"]),
                             session_id=session_id,
                             request_id=request_id,
+                            traceparent=traceparent,
                             cancel_token=token,
                             cwd=body.get("cwd"),
                             active_project=body.get("active_project"),
@@ -482,6 +556,13 @@ class LocalHTTPDaemon:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
         self._server = _QuietThreadingHTTPServer((self.host, self.port), _Handler)
+        if self.idle_sleep_seconds > 0.0:
+            self._sleep_thread = threading.Thread(
+                target=self._sleep_worker,
+                name="dsh-memgraph-sleep-time",
+                daemon=True,
+            )
+            self._sleep_thread.start()
         if background:
             self._thread = threading.Thread(
                 target=self._server.serve_forever,
@@ -503,3 +584,6 @@ class LocalHTTPDaemon:
         if self._thread is not None:
             self._thread.join(timeout=3.0)
             self._thread = None
+        if self._sleep_thread is not None:
+            self._sleep_thread.join(timeout=2.0)
+            self._sleep_thread = None

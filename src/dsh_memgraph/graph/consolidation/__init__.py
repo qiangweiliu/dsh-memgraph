@@ -16,6 +16,7 @@ from dsh_memgraph.domain.ports import (
 from dsh_memgraph.graph.consolidation.community import rebuild_communities
 from dsh_memgraph.graph.consolidation.decay import apply_edge_decay_and_archive
 from dsh_memgraph.graph.consolidation.entity_resolution import resolve_duplicate_entities
+from dsh_memgraph.graph.consolidation.sleep_time import run_sleep_time_consolidation
 
 
 class ConsolidationPipeline:
@@ -131,9 +132,47 @@ class ConsolidationPipeline:
             summary=f"衰减 {decayed} 条边，冷归档 {archived} 条边",
             metrics={"edges_decayed": decayed, "edges_archived": archived},
         )
+
+        # Checkpoint 4: Sleep-Time Compute (Procedural distillation, A-MEM evolution, Hindsight beliefs)
+        procedural_distilled = 0
+        beliefs_reinforced = 0
+        events_evolved = 0
+        token.raise_if_cancelled(
+            "c_sleep",
+            policy="checkpoint_paused",
+            partial_result={
+                "completed_stages": list(completed_stages),
+                "entities_merged": merged,
+                "communities_updated": communities,
+                "edges_decayed": decayed,
+                "edges_archived": archived,
+            },
+        )
+        self.observer.update_stage(run_id, "c_sleep", StageState.RUNNING, summary="Sleep-Time 技能提炼、A-MEM 演化与信念校准")
+        with token.shield(), self.graph_store.atomic():
+            procedural_distilled, beliefs_reinforced, events_evolved = run_sleep_time_consolidation(
+                self.graph_store,
+                self.search_index,
+                embedding_port=self.embedding_port,
+            )
+        completed_stages.append("c_sleep")
+        self.observer.update_stage(
+            run_id,
+            "c_sleep",
+            StageState.DONE,
+            summary=f"提炼技能={procedural_distilled} | 演化={events_evolved} | 信念强化={beliefs_reinforced}",
+            metrics={
+                "procedural_rules_distilled": procedural_distilled,
+                "beliefs_reinforced": beliefs_reinforced,
+                "events_evolved": events_evolved,
+            },
+        )
         return ConsolidationReport(
             entities_merged=merged,
             communities_updated=communities,
             edges_decayed=decayed,
             edges_archived=archived,
+            procedural_rules_distilled=procedural_distilled,
+            beliefs_reinforced=beliefs_reinforced,
+            events_evolved=events_evolved,
         )

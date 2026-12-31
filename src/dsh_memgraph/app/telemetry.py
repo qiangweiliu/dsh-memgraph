@@ -59,8 +59,19 @@ CONSOLIDATE_STAGE_DEFS: list[tuple[str, str, str]] = [
     ("c_entity", "L2C", "实体别名消歧"),
     ("c_community", "L2C", "社区聚类摘要"),
     ("c_decay", "L2C", "边权重衰减归档"),
+    ("c_sleep", "L2C", "Sleep-Time 技能提炼与演化"),
     ("c_done", "L5", "治理完成"),
 ]
+
+
+def parse_or_create_traceparent(traceparent: str | None = None) -> tuple[str, str, str | None]:
+    """Parse W3C `traceparent` (`00-<trace_id>-<parent_span_id>-<flags>`) or mint fresh OTel IDs."""
+    raw = (traceparent or "").strip()
+    if raw:
+        parts = raw.split("-")
+        if len(parts) >= 4 and len(parts[1]) == 32 and len(parts[2]) == 16:
+            return parts[1].lower(), uuid.uuid4().hex[:16], parts[2].lower()
+    return uuid.uuid4().hex, uuid.uuid4().hex[:16], None
 
 
 def _utc_now_iso() -> str:
@@ -140,9 +151,20 @@ class ExecutionTraceHub(ExecutionObserverPort):
         stage_defs: list[tuple[str, str, str]],
         step_delay_ms: int = 0,
         session_id: str | None = None,
+        traceparent: str | None = None,
+        otel_attributes: dict[str, Any] | None = None,
     ) -> str:
         run_id = f"run:{pipeline.value}:{uuid.uuid4().hex[:8]}"
         now_iso = _utc_now_iso()
+        trace_id, span_id, parent_span_id = parse_or_create_traceparent(traceparent)
+        attrs: dict[str, Any] = {
+            "gen_ai.system": "dsh-memgraph",
+            "dsh.pipeline": pipeline.value,
+        }
+        if session_id:
+            attrs["mcp.session.id"] = session_id
+        if otel_attributes:
+            attrs.update(otel_attributes)
         stages = {
             sid: ExecutionStageSnapshot(stage_id=sid, layer=layer, label=label, state=StageState.IDLE)
             for sid, layer, label in stage_defs
@@ -152,6 +174,10 @@ class ExecutionTraceHub(ExecutionObserverPort):
             pipeline=pipeline,
             title=title,
             session_id=session_id,
+            trace_id=trace_id,
+            span_id=span_id,
+            parent_span_id=parent_span_id,
+            otel_attributes=attrs,
             status="running",
             current_stage_id=None,
             started_at=now_iso,

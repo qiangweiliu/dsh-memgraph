@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from datetime import datetime, timezone
 
 from dsh_memgraph.domain.models import (
     EdgeType,
     FactClaim,
+    GraphView,
     RelationScope,
     TemporalGraphEdge,
 )
@@ -45,9 +47,20 @@ class TemporalConflictResolver:
             and str(e.properties.get("predicate", "")).lower() == claim.predicate.lower()
         ]
 
-        # If identical active fact already exists, keep/refresh it
+        # Hindsight Evolving Beliefs: if identical active fact recurs from a new event, reinforce support_count
         for edge in existing_active:
             if edge.target_id == target_node_id:
+                seen_events = list(edge.properties.get("supporting_event_ids") or [])
+                if not seen_events and edge.properties.get("event_id"):
+                    seen_events.append(str(edge.properties["event_id"]))
+                if event_id and event_id not in seen_events:
+                    seen_events.append(event_id)
+                    edge.support_count = max(edge.support_count + 1, len(seen_events))
+                    base_w = float(edge.properties.get("base_weight", edge.weight))
+                    edge.properties["base_weight"] = base_w
+                    edge.properties["supporting_event_ids"] = seen_events[-12:]
+                    edge.weight = round(min(1.35, base_w + 0.08 * math.log1p(edge.support_count - 1)), 3)
+                    self.graph_store.upsert_edge(edge)
                 return edge
 
         superseded_id: str | None = None
@@ -58,6 +71,11 @@ class TemporalConflictResolver:
                     edge_id=old_edge.edge_id,
                     invalid_at=valid_at,
                     expired_at=now,
+                )
+                self.graph_store.append_event_log(
+                    "fact_invalidated",
+                    old_edge.edge_id,
+                    {"subject": claim.subject, "predicate": claim.predicate, "new_object": claim.obj, "event_id": event_id},
                 )
                 superseded_id = old_edge.edge_id
             else:
@@ -107,7 +125,9 @@ class TemporalConflictResolver:
             target_id=target_node_id,
             edge_type=EdgeType.FACT_CLAIM,
             scope=scope,
+            graph_view=GraphView.SEMANTIC,
             weight=round(0.7 + 0.3 * claim.confidence, 3),
+            support_count=1,
             valid_at=valid_at,
             invalid_at=invalid_at,
             created_at=created_at,
@@ -118,6 +138,7 @@ class TemporalConflictResolver:
                 "subject": claim.subject,
                 "object": claim.obj,
                 "event_id": event_id,
+                "supporting_event_ids": [event_id] if event_id else [],
             },
         )
         self.graph_store.upsert_edge(edge)

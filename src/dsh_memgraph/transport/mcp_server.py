@@ -15,7 +15,7 @@ from dsh_memgraph.domain.cancellation import CancellationToken
 from dsh_memgraph.domain.exceptions import OperationCancelledError
 
 
-SERVER_INFO = {"name": "dsh-memgraph", "version": "0.2.0"}
+SERVER_INFO = {"name": "dsh-memgraph", "version": "0.3.0"}
 
 TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
@@ -155,6 +155,7 @@ class StdioMCPServer:
         self.http_timeout = http_timeout
         self._inflight_lock = threading.Lock()
         self._inflight: dict[str, CancellationToken] = {}
+        self._subscriptions: set[str] = set()
         self._stdout_lock = threading.Lock()
 
     def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
@@ -166,8 +167,11 @@ class StdioMCPServer:
             return self._result(
                 msg_id,
                 {
-                    "protocolVersion": params.get("protocolVersion", "2024-11-05"),
-                    "capabilities": {"tools": {}},
+                    "protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                    "capabilities": {
+                        "tools": {},
+                        "resources": {"subscribe": True, "listChanged": True},
+                    },
                     "serverInfo": SERVER_INFO,
                 },
             )
@@ -178,6 +182,20 @@ class StdioMCPServer:
             return None
         if method == "ping":
             return self._result(msg_id, {})
+        if method == "resources/list":
+            return self._handle_resources_list(msg_id)
+        if method == "resources/read":
+            return self._handle_resources_read(msg_id, params)
+        if method == "resources/subscribe":
+            uri = str(params.get("uri") or "").strip()
+            if not uri:
+                return self._error(msg_id, -32602, "uri is required")
+            self._subscriptions.add(uri)
+            return self._result(msg_id, {"subscribed": True, "uri": uri})
+        if method == "resources/unsubscribe":
+            uri = str(params.get("uri") or "").strip()
+            self._subscriptions.discard(uri)
+            return self._result(msg_id, {"unsubscribed": True, "uri": uri})
         if method == "tools/list":
             return self._result(msg_id, {"tools": TOOLS_SCHEMA})
         if method == "tools/call":
@@ -185,6 +203,35 @@ class StdioMCPServer:
         if msg_id is not None:
             return self._error(msg_id, -32601, f"Method not found: {method}")
         return None
+
+    def _handle_resources_list(self, msg_id: Any) -> dict[str, Any]:
+        try:
+            if self.daemon_url:
+                resp = self._http_request("GET", "/resources")
+                resources = resp.get("resources", []) if isinstance(resp, dict) else []
+            else:
+                assert self.plugin is not None
+                resources = self.plugin.list_mcp_resources()
+            return self._result(msg_id, {"resources": resources})
+        except Exception as exc:
+            return self._error(msg_id, -32603, f"Failed to list resources: {exc}")
+
+    def _handle_resources_read(self, msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
+        uri = str(params.get("uri") or "").strip()
+        if not uri:
+            return self._error(msg_id, -32602, "Missing resource uri")
+        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        traceparent = str(meta.get("traceparent") or "").strip() or None
+        try:
+            if self.daemon_url:
+                qs = urllib.parse.urlencode({"uri": uri})
+                item = self._http_request("GET", f"/resources/read?{qs}", traceparent=traceparent)
+            else:
+                assert self.plugin is not None
+                item = self.plugin.read_mcp_resource(uri)
+            return self._result(msg_id, {"contents": [item]})
+        except Exception as exc:
+            return self._error(msg_id, -32602, str(exc))
 
     def _handle_cancelled_notification(self, params: dict[str, Any]) -> None:
         """Per MCP spec: cancel matching in-flight request; ignore unknown/finished IDs; never respond."""
@@ -223,6 +270,7 @@ class StdioMCPServer:
         body: dict[str, Any] | None = None,
         session_id: str | None = None,
         request_id: str | None = None,
+        traceparent: str | None = None,
         timeout: float | None = None,
     ) -> Any:
         assert self.daemon_url is not None
@@ -232,6 +280,8 @@ class StdioMCPServer:
             headers["X-DSH-Session-Id"] = session_id
         if request_id:
             headers["X-Request-Id"] = request_id
+        if traceparent:
+            headers["traceparent"] = traceparent
         data: bytes | None = None
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -264,6 +314,7 @@ class StdioMCPServer:
         args: dict[str, Any],
         session_id: str | None,
         request_id: str | None,
+        traceparent: str | None = None,
     ) -> Any:
         if name == "memory_query":
             payload: dict[str, Any] = {
@@ -281,7 +332,9 @@ class StdioMCPServer:
                 payload["session_id"] = session_id
             if request_id:
                 payload["request_id"] = request_id
-            return self._http_request("POST", "/query", body=payload, session_id=session_id, request_id=request_id)
+            return self._http_request(
+                "POST", "/query", body=payload, session_id=session_id, request_id=request_id, traceparent=traceparent
+            )
 
         if name == "memory_sync":
             payload = {
@@ -365,6 +418,7 @@ class StdioMCPServer:
         session_id: str | None,
         request_id: str | None,
         cancel_token: CancellationToken,
+        traceparent: str | None = None,
     ) -> Any:
         assert self.plugin is not None
         step_delay_ms = int(args.get("step_delay_ms", 0))
@@ -373,6 +427,7 @@ class StdioMCPServer:
                 query=str(args["query"]),
                 session_id=session_id,
                 request_id=request_id,
+                traceparent=traceparent,
                 cancel_token=cancel_token,
                 cwd=args.get("cwd"),
                 active_project=args.get("active_project"),
@@ -388,6 +443,7 @@ class StdioMCPServer:
                 force=bool(args.get("force", False)),
                 session_id=session_id,
                 request_id=request_id,
+                traceparent=traceparent,
                 cancel_token=cancel_token,
                 step_delay_ms=step_delay_ms,
             )
@@ -395,6 +451,7 @@ class StdioMCPServer:
             return self.plugin.consolidate(
                 session_id=session_id,
                 request_id=request_id,
+                traceparent=traceparent,
                 cancel_token=cancel_token,
                 step_delay_ms=step_delay_ms,
             ).to_dict()
@@ -446,6 +503,8 @@ class StdioMCPServer:
             return self._error(msg_id, -32602, f"Unknown tool: {name}")
 
         session_id = self._resolve_session_id(args)
+        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        traceparent = str(meta.get("traceparent") or "").strip() or None
         req_key = str(msg_id) if msg_id is not None else None
         token = CancellationToken()
         if req_key is not None:
@@ -453,9 +512,9 @@ class StdioMCPServer:
                 self._inflight[req_key] = token
         try:
             if self.daemon_url:
-                payload = self._dispatch_via_daemon(name, args, session_id, req_key)
+                payload = self._dispatch_via_daemon(name, args, session_id, req_key, traceparent=traceparent)
             else:
-                payload = self._dispatch_embedded(name, args, session_id, req_key, token)
+                payload = self._dispatch_embedded(name, args, session_id, req_key, token, traceparent=traceparent)
             if token.is_cancelled:
                 # Per MCP spec: suppress stale result if cancelled concurrently before emitting
                 return None

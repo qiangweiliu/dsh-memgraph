@@ -482,6 +482,129 @@ def collect_file_briefs(
     return briefs
 
 
+_LOCAL_IMPORT_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"""^\s*from\s+\.?([A-Za-z0-9_.-]+)\s+import\b""", re.MULTILINE),
+    re.compile(r"""^\s*import\s+([A-Za-z0-9_.-]+)""", re.MULTILINE),
+    re.compile(r"""(?:from|require\s*\()\s*['"]\.?/([A-Za-z0-9_./-]+)['"]"""),
+    re.compile(r"""^\s*#include\s*"([^"]+)" """, re.MULTILINE),
+    re.compile(r"""^\s*#include\s*"([^"]+)"\s*$""", re.MULTILINE),
+)
+
+_SCOPED_RULE_FILES: tuple[str, ...] = (
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".dshrules",
+    ".cursorrules",
+)
+
+
+def compute_directory_file_ranks(
+    directory: Path,
+    sample_files: list[str],
+    *,
+    max_bytes: int = 2048,
+    iterations: int = 12,
+) -> dict[str, float]:
+    """Aider Repo-Map inspired lightweight dependency-graph PageRank over direct code files.
+
+    Reads at most `max_bytes` from each notable code file (zero AST / zero external deps) to
+    detect sibling references (`import`, `require`, `#include`) and rank architectural hub files.
+    """
+    code_files = [f for f in sample_files if Path(f).suffix.lower() in _CODE_EXTENSIONS]
+    if len(code_files) < 2:
+        return {f: 1.0 for f in code_files}
+
+    stem_to_files: dict[str, list[str]] = {}
+    name_to_file: dict[str, str] = {}
+    for fname in code_files:
+        name_to_file[fname.lower()] = fname
+        stem_to_files.setdefault(Path(fname).stem.lower(), []).append(fname)
+
+    out_links: dict[str, set[str]] = {f: set() for f in code_files}
+    in_links: dict[str, set[str]] = {f: set() for f in code_files}
+
+    for fname in code_files:
+        fpath = directory / fname
+        try:
+            with fpath.open("rb") as fh:
+                raw = fh.read(max_bytes)
+            if b"\x00" in raw[:256]:
+                continue
+            head = raw.decode("utf-8-sig", errors="replace")
+        except OSError:
+            continue
+
+        for pat in _LOCAL_IMPORT_RES:
+            for m in pat.findall(head):
+                ref = str(m or "").strip().replace("\\", "/")
+                if not ref:
+                    continue
+                tail = ref.rsplit("/", 1)[-1]
+                tail_low = tail.lower()
+                tail_stem = Path(tail).stem.lower()
+                targets: list[str] = []
+                if tail_low in name_to_file:
+                    targets.append(name_to_file[tail_low])
+                elif tail_stem in stem_to_files:
+                    targets.extend(stem_to_files[tail_stem])
+                else:
+                    # Handle dotted python imports like pkg.sub.mod
+                    last_part = tail_low.rsplit(".", 1)[-1]
+                    if last_part in stem_to_files:
+                        targets.extend(stem_to_files[last_part])
+                for tgt in targets:
+                    if tgt != fname:
+                        out_links[fname].add(tgt)
+                        in_links[tgt].add(fname)
+
+    n = len(code_files)
+    # Give slight prior boost to entrypoints (index/main/app/plugin/service) & referenced hubs
+    ranks: dict[str, float] = {f: 1.0 / n for f in code_files}
+    damping = 0.85
+    for _ in range(iterations):
+        next_ranks: dict[str, float] = {}
+        dangling_mass = sum(ranks[f] for f in code_files if not out_links[f])
+        for f in code_files:
+            incoming = sum(ranks[src] / len(out_links[src]) for src in in_links[f] if out_links[src])
+            next_ranks[f] = (1.0 - damping) / n + damping * (incoming + dangling_mass / n)
+        ranks = next_ranks
+
+    max_r = max(ranks.values(), default=1.0) or 1.0
+    return {
+        f: round(ranks[f] / max_r, 3)
+        for f in sorted(code_files, key=lambda x: (-ranks[x], x.lower()))
+    }
+
+
+def extract_scoped_rules(directory: Path, *, max_bytes: int = 4096, limit: int = 5) -> list[str]:
+    """Anthropic Progressive Disclosure: extract concise directory-scoped rules from AGENTS.md / CLAUDE.md."""
+    rules: list[str] = []
+    for fname in _SCOPED_RULE_FILES:
+        p = directory / fname
+        if not p.is_file():
+            continue
+        try:
+            with p.open("rb") as fh:
+                raw = fh.read(max_bytes)
+            if b"\x00" in raw[:256]:
+                continue
+            text = raw.decode("utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        for ln in text.splitlines():
+            s = ln.strip()
+            if not s or s.startswith(("```", "---", "===", "![")):
+                continue
+            if s.startswith("#"):
+                continue
+            cleaned = _clean_brief(s.lstrip("-*•0123456789.) ").strip(), max_len=120)
+            if len(cleaned) >= 8 and cleaned not in rules:
+                rules.append(f"[{fname}] {cleaned}")
+            if len(rules) >= limit:
+                return rules
+    return rules
+
+
 _MANIFEST_AND_DOC_FILENAMES: frozenset[str] = frozenset(
     {
         "readme.md",

@@ -6,7 +6,7 @@ import hashlib
 import re
 from abc import abstractmethod
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from dsh_memgraph.domain.config import SummarizationConfig
@@ -58,7 +58,7 @@ HIGH_SIGNAL_KEYWORDS = (
 )
 
 DECISION_CUES = (
-    "决定", "采用", "确定", "改为", "选用", "最终", "结论", "方案", "切换为", "迁移至", "迁移到",
+    "决定", "采用", "确定", "改为", "改用", "选用", "最终", "结论", "方案", "切换为", "迁移至", "迁移到",
     "decided", "chose", "switched to", "migrated to", "will use", "conclusion", "agreed",
 )
 
@@ -86,6 +86,103 @@ PARAM_ADJUST_RE = re.compile(
     r"(?:\b\d+\s*(?:ms|s|sec|mb|gb|kb|px|hz|port)\b|(?:端口|超时|阈值|并发|连接池|缓存|步长|参数|批次)[^\n]{0,16}\d+)",
     re.IGNORECASE,
 )
+FORESIGHT_CUE_RE = re.compile(
+    r"(?:下次(?:记得|要|再|发布前)|回头再|待办|后续(?:计划|需要|再|记得)|下周(?:再|要|记得)|明天(?:再|要|记得)|"
+    r"发布前(?:记得|需要|要)|TODO[:：]|\bnext\s+time\b|\bremind\s+me\b|\bfollow\s+up\b|\bto\s+do\b)",
+    re.IGNORECASE,
+)
+VAGUE_COREF_RE = re.compile(r"(那个脚本|这个脚本|那个文件|这个文件|那个项目|这个项目|刚才那个|that\s+script|that\s+file|that\s+project)", re.IGNORECASE)
+_REL_DAY_OFFSETS: list[tuple[re.Pattern[str], int]] = [
+    (re.compile(r"前天(?!\(\d{4}-)"), -2),
+    (re.compile(r"昨天(?!\(\d{4}-)"), -1),
+    (re.compile(r"明天(?!\(\d{4}-)"), 1),
+    (re.compile(r"后天(?!\(\d{4}-)"), 2),
+    (re.compile(r"\byesterday\b(?!\s*\(\d{4}-)", re.IGNORECASE), -1),
+    (re.compile(r"\btomorrow\b(?!\s*\(\d{4}-)", re.IGNORECASE), 1),
+]
+
+
+def normalize_semantic_text(
+    text: str,
+    *,
+    day: str,
+    known_paths: list[str] | None = None,
+    known_entities: list[str] | None = None,
+) -> str:
+    """SimpleMem-inspired semantic lossless compression:
+    1. Anchor relative day words ('昨天', '明天', 'yesterday', 'tomorrow') to absolute ISO dates;
+    2. Disambiguate vague coreferences ('那个脚本', '这个文件') using episode-local concrete referents.
+    """
+    out = text
+    try:
+        ref_date = date.fromisoformat(day[:10])
+    except ValueError:
+        ref_date = None
+    if ref_date is not None:
+        for pat, offset in _REL_DAY_OFFSETS:
+            target_iso = (ref_date + timedelta(days=offset)).isoformat()
+            out = pat.sub(lambda m, iso=target_iso: f"{m.group(0)}({iso})", out)
+
+    # Disambiguate vague file/script/project pronouns using concrete filenames/entities from the same episode
+    if VAGUE_COREF_RE.search(out):
+        concrete_file = ""
+        for p in (known_paths or []):
+            base = p.replace("\\", "/").rsplit("/", 1)[-1]
+            if "." in base and len(base) <= 48:
+                concrete_file = base
+                break
+        if not concrete_file:
+            for ent in (known_entities or []):
+                if "." in ent and len(ent) <= 48:
+                    concrete_file = ent
+                    break
+        concrete_proj = (known_entities or [""])[0] if known_entities else ""
+
+        def _resolve_ref(m: re.Match[str]) -> str:
+            tok = m.group(0)
+            low = tok.lower()
+            if ("项目" in tok or "project" in low) and concrete_proj and concrete_proj.lower() not in out.lower():
+                return f"{tok}[{concrete_proj}]"
+            if ("脚本" in tok or "文件" in tok or "script" in low or "file" in low) and concrete_file and concrete_file.lower() not in out.lower():
+                return f"{tok}[{concrete_file}]"
+            if concrete_file and concrete_file.lower() not in out.lower():
+                return f"{tok}[{concrete_file}]"
+            return tok
+
+        out = VAGUE_COREF_RE.sub(_resolve_ref, out, count=2)
+    return out
+
+
+def extract_foresight_items(tagged_sentences: list[tuple[str, str]], *, day: str) -> list[str]:
+    """EverMemOS Foresight: extract time-bounded pending commitments / reminders from user turns."""
+    items: list[str] = []
+    for role, s in tagged_sentences:
+        if role != "user":
+            continue
+        if not FORESIGHT_CUE_RE.search(s):
+            continue
+        cleaned = normalize_semantic_text(s.lstrip("#-*• ").strip(), day=day)[:160]
+        if cleaned and cleaned not in items:
+            items.append(cleaned)
+        if len(items) >= 4:
+            break
+    return items
+
+
+def classify_memory_layer(
+    event_kind: str,
+    *,
+    pitfalls: list[str],
+    decisions: list[str],
+    process_steps: list[str],
+    fact_claims: list[FactClaim],
+) -> str:
+    """Map an event into Cognitive Memory Taxonomy: procedural | semantic | episodic."""
+    if event_kind == "constraint" or (pitfalls and (decisions or process_steps)):
+        return "procedural"
+    if event_kind in {"preference", "decision"} or bool(fact_claims):
+        return "semantic"
+    return "episodic"
 
 STOPWORDS = {
     "the", "and", "for", "with", "that", "this", "from", "into", "have", "has",
@@ -555,11 +652,13 @@ class HeuristicExtractor(DayExtractor):
                         event_id=f"evt:{day}:{hashlib.sha1(seed.encode('utf-8')).hexdigest()[:10]}",
                         day=day,
                         title=title,
-                        summary=cleaned,
+                        summary=normalize_semantic_text(cleaned, day=day),
                         occurred_at=rec.timestamp or f"{day}T00:00:00",
                         importance=0.92 if is_constraint else 0.90,
                         event_kind=kind,
+                        memory_layer="procedural" if is_constraint else "semantic",
                         source_origin="user_fact",
+                        mem_cube_scope="user",
                         source_turns=1,
                         confidence=0.94 if is_constraint else 0.92,
                         decisions=[cleaned],
@@ -719,21 +818,45 @@ class HeuristicExtractor(DayExtractor):
 
         seed = f"{day}:{index}:{cluster[0].record_id}:{title}"
         event_id = f"evt:{day}:{hashlib.sha1(seed.encode('utf-8')).hexdigest()[:10]}"
+        foresight_items = extract_foresight_items(tagged_sentences, day=day)
+        compressed_summary = normalize_semantic_text(
+            summary_text or title,
+            day=day,
+            known_paths=related_paths,
+            known_entities=entities,
+        )[:420]
+        compressed_title = normalize_semantic_text(
+            title,
+            day=day,
+            known_paths=related_paths,
+            known_entities=entities,
+        )[:78]
+        memory_layer = classify_memory_layer(
+            event_kind,
+            pitfalls=pitfalls,
+            decisions=decisions,
+            process_steps=process_steps,
+            fact_claims=claims,
+        )
+        mem_cube_scope = "user" if event_kind in {"preference", "constraint"} else ("project" if related_paths else "global")
 
         return MemoryEvent(
             event_id=event_id,
             day=day,
-            title=title,
-            summary=summary_text or title,
+            title=compressed_title or title,
+            summary=compressed_summary or title,
             occurred_at=occurred_at,
             importance=importance,
             event_kind=event_kind,
+            memory_layer=memory_layer,
             source_origin=source_origin,
+            mem_cube_scope=mem_cube_scope,
             source_turns=source_turns,
             confidence=confidence,
             decisions=decisions,
             pitfalls=pitfalls,
             process_steps=process_steps,
+            foresight_items=foresight_items,
             fact_claims=claims,
             entities=entities,
             related_paths=related_paths,
@@ -759,8 +882,12 @@ class HeuristicExtractor(DayExtractor):
             else:
                 base = merged[matched_idx]
                 base.source_turns += ev.source_turns
+                base.support_count += ev.support_count
                 base.importance = max(base.importance, ev.importance)
                 base.confidence = round(min(0.98, max(base.confidence, ev.confidence) + 0.03), 2)
+                for fi in ev.foresight_items:
+                    if fi not in base.foresight_items and len(base.foresight_items) < 4:
+                        base.foresight_items.append(fi)
                 for p in ev.provenance:
                     if not any(
                         bp.source_path == p.source_path and bp.start_line == p.start_line

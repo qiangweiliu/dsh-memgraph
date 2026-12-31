@@ -50,6 +50,7 @@ class GraphPPRArm:
         only_valid: bool,
         as_of: str | None,
         top_k: int = 20,
+        active_views: list[str] | None = None,
     ) -> list[SearchHit]:
         subgraph = self.scope_port.extract_local_subgraph(
             project_id=project_id,
@@ -68,7 +69,8 @@ class GraphPPRArm:
             channel="graph_ppr_local",
             top_k=top_k,
             anchor_distances=subgraph.anchor_distances,
-            allowed_types={NodeType.EVENT, NodeType.DIRECTORY, NodeType.PROJECT},
+            allowed_types={NodeType.EVENT, NodeType.PROCEDURAL, NodeType.FORESIGHT, NodeType.DIRECTORY, NodeType.PROJECT},
+            active_views=active_views,
         )
 
     def recall_global(
@@ -78,6 +80,7 @@ class GraphPPRArm:
         only_valid: bool,
         as_of: str | None,
         top_k: int = 20,
+        active_views: list[str] | None = None,
     ) -> list[SearchHit]:
         global_view = self.scope_port.load_global_graph(only_valid=only_valid, as_of=as_of)
         if not global_view.nodes:
@@ -89,7 +92,16 @@ class GraphPPRArm:
             detected_days=detected_days,
             channel="graph_ppr_global",
             top_k=top_k,
-            allowed_types={NodeType.EVENT, NodeType.COMMUNITY, NodeType.DAY, NodeType.PROJECT, NodeType.DIRECTORY},
+            allowed_types={
+                NodeType.EVENT,
+                NodeType.PROCEDURAL,
+                NodeType.FORESIGHT,
+                NodeType.COMMUNITY,
+                NodeType.DAY,
+                NodeType.PROJECT,
+                NodeType.DIRECTORY,
+            },
+            active_views=active_views,
         )
 
     def _run_ppr(
@@ -102,6 +114,7 @@ class GraphPPRArm:
         top_k: int,
         allowed_types: set[NodeType],
         anchor_distances: dict[str, int] | None = None,
+        active_views: list[str] | None = None,
     ) -> list[SearchHit]:
         q_tokens = _tokenize(query)
         day_set = set(detected_days)
@@ -153,7 +166,8 @@ class GraphPPRArm:
         seed_total = sum(seeds.values())
         personalization = {nid: val / seed_total for nid, val in seeds.items()}
 
-        # Build weighted transition map (bounded to active_nodes when pruned)
+        # Build MAGMA view-weighted transition map (bounded to active_nodes when pruned)
+        active_view_set = set(active_views) if active_views else None
         adj: dict[str, list[tuple[str, float]]] = defaultdict(list)
         out_weight: dict[str, float] = defaultdict(float)
         for e in edges:
@@ -161,6 +175,8 @@ class GraphPPRArm:
                 if active_nodes is not None and (e.source_id not in active_nodes or e.target_id not in active_nodes):
                     continue
                 w = max(0.05, e.weight)
+                if active_view_set is not None and e.graph_view is not None:
+                    w *= 1.45 if e.graph_view.value in active_view_set else 0.55
                 adj[e.source_id].append((e.target_id, w))
                 adj[e.target_id].append((e.source_id, w))
                 out_weight[e.source_id] += w
@@ -202,7 +218,29 @@ class GraphPPRArm:
             hits.append(SearchHit(node_id=nid, score=combined, channel=channel))
 
         hits.sort(key=lambda h: (-h.score, h.node_id))
-        return hits[:top_k]
+        # SYNAPSE Lateral Inhibition: dampen redundant near-duplicate event echoes so distinct hops survive
+        inhibited: list[SearchHit] = []
+        accepted_sigs: list[set[str]] = []
+        for h in hits:
+            nd = nodes.get(h.node_id)
+            if nd is not None and nd.node_type in {NodeType.EVENT, NodeType.PROCEDURAL}:
+                sig = _tokenize(f"{nd.label} {nd.summary_text[:140]}")
+                is_echo = False
+                if len(sig) >= 3:
+                    for prev_sig in accepted_sigs:
+                        union = len(sig | prev_sig)
+                        if union and (len(sig & prev_sig) / union) >= 0.68:
+                            is_echo = True
+                            break
+                if is_echo:
+                    inhibited.append(SearchHit(node_id=h.node_id, score=h.score * 0.60, channel=h.channel))
+                else:
+                    accepted_sigs.append(sig)
+                    inhibited.append(h)
+            else:
+                inhibited.append(h)
+        inhibited.sort(key=lambda h: (-h.score, h.node_id))
+        return inhibited[:top_k]
 
     @staticmethod
     def _seed_match(raw_query: str, q_tokens: set[str], node: GraphNode) -> float:

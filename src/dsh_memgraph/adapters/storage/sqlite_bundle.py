@@ -12,7 +12,7 @@ from typing import Iterator
 
 logger = logging.getLogger("dsh_memgraph.sqlite")
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def utc_now_iso() -> str:
@@ -189,6 +189,8 @@ class SQLiteBundle:
                     project_summary TEXT NOT NULL DEFAULT '',
                     sample_files_json TEXT NOT NULL DEFAULT '[]',
                     file_briefs_json TEXT NOT NULL DEFAULT '{}',
+                    file_ranks_json TEXT NOT NULL DEFAULT '{}',
+                    scoped_rules_json TEXT NOT NULL DEFAULT '[]',
                     role_tag TEXT NOT NULL DEFAULT '',
                     dir_mtime_ns INTEGER NOT NULL DEFAULT 0,
                     content_fingerprint TEXT NOT NULL DEFAULT '',
@@ -203,6 +205,8 @@ class SQLiteBundle:
                 "ALTER TABLE directories ADD COLUMN project_summary TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE directories ADD COLUMN sample_files_json TEXT NOT NULL DEFAULT '[]'",
                 "ALTER TABLE directories ADD COLUMN file_briefs_json TEXT NOT NULL DEFAULT '{}'",
+                "ALTER TABLE directories ADD COLUMN file_ranks_json TEXT NOT NULL DEFAULT '{}'",
+                "ALTER TABLE directories ADD COLUMN scoped_rules_json TEXT NOT NULL DEFAULT '[]'",
                 "ALTER TABLE directories ADD COLUMN role_tag TEXT NOT NULL DEFAULT ''",
                 "ALTER TABLE directories ADD COLUMN dir_mtime_ns INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE directories ADD COLUMN content_fingerprint TEXT NOT NULL DEFAULT ''",
@@ -291,13 +295,73 @@ class SQLiteBundle:
                 """
                 CREATE TABLE IF NOT EXISTS search_vectors (
                     node_id TEXT PRIMARY KEY,
-                    embedding_json TEXT NOT NULL,
+                    embedding_json TEXT NOT NULL DEFAULT '',
+                    embedding_blob BLOB,
+                    quant_scale REAL NOT NULL DEFAULT 1.0,
+                    dim INTEGER NOT NULL DEFAULT 0,
                     norm REAL NOT NULL,
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY (node_id) REFERENCES search_docs(node_id) ON DELETE CASCADE
                 );
                 """
             )
+            # Event-Sourced append-only local-first projection log
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS memory_event_log (
+                    seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT NOT NULL,
+                    op_type TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}'
+                );
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_evlog_ts ON memory_event_log(ts DESC);")
+            if 3 not in applied:
+                ev_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(memory_events)").fetchall()
+                }
+                for col_name, col_ddl in (
+                    ("memory_layer", "ALTER TABLE memory_events ADD COLUMN memory_layer TEXT NOT NULL DEFAULT 'episodic'"),
+                    ("mem_cube_scope", "ALTER TABLE memory_events ADD COLUMN mem_cube_scope TEXT NOT NULL DEFAULT 'global'"),
+                    ("support_count", "ALTER TABLE memory_events ADD COLUMN support_count INTEGER NOT NULL DEFAULT 1"),
+                    ("contradict_count", "ALTER TABLE memory_events ADD COLUMN contradict_count INTEGER NOT NULL DEFAULT 0"),
+                    ("foresight_json", "ALTER TABLE memory_events ADD COLUMN foresight_json TEXT NOT NULL DEFAULT '[]'"),
+                ):
+                    if col_name not in ev_cols:
+                        conn.execute(col_ddl)
+                edge_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(graph_edges)").fetchall()
+                }
+                for col_name, col_ddl in (
+                    ("graph_view", "ALTER TABLE graph_edges ADD COLUMN graph_view TEXT NOT NULL DEFAULT 'semantic'"),
+                    ("support_count", "ALTER TABLE graph_edges ADD COLUMN support_count INTEGER NOT NULL DEFAULT 1"),
+                ):
+                    if col_name not in edge_cols:
+                        conn.execute(col_ddl)
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_edges_view ON graph_edges(graph_view);")
+                vec_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(search_vectors)").fetchall()
+                }
+                for col_name, col_ddl in (
+                    ("embedding_blob", "ALTER TABLE search_vectors ADD COLUMN embedding_blob BLOB"),
+                    ("quant_scale", "ALTER TABLE search_vectors ADD COLUMN quant_scale REAL NOT NULL DEFAULT 1.0"),
+                    ("dim", "ALTER TABLE search_vectors ADD COLUMN dim INTEGER NOT NULL DEFAULT 0"),
+                ):
+                    if col_name not in vec_cols:
+                        conn.execute(col_ddl)
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
+                    (
+                        3,
+                        "v3 cognitive taxonomy, MAGMA graph_view, Int8 BLOB vectors, Repo Map ranks, scoped rules, event log",
+                        utc_now_iso(),
+                    ),
+                )
             try:
                 conn.execute(
                     """

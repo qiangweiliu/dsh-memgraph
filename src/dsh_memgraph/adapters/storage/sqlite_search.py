@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import array
 import json
 import math
 import re
@@ -108,16 +109,20 @@ class SQLiteSearchIndexAdapter(SearchIndexPort):
             if embedding:
                 norm = math.sqrt(sum(v * v for v in embedding))
                 if norm > 0:
+                    blob, scale, dim = self._quantize_int8(embedding)
                     self._b.conn.execute(
                         """
-                        INSERT INTO search_vectors (node_id, embedding_json, norm, updated_at)
-                        VALUES (?, ?, ?, ?)
+                        INSERT INTO search_vectors (node_id, embedding_json, embedding_blob, quant_scale, dim, norm, updated_at)
+                        VALUES (?, '', ?, ?, ?, ?, ?)
                         ON CONFLICT(node_id) DO UPDATE SET
                             embedding_json = excluded.embedding_json,
+                            embedding_blob = excluded.embedding_blob,
+                            quant_scale = excluded.quant_scale,
+                            dim = excluded.dim,
                             norm = excluded.norm,
                             updated_at = excluded.updated_at
                         """,
-                        (node_id, json.dumps(embedding), norm, now),
+                        (node_id, blob, scale, dim, norm, now),
                     )
 
     def delete_document(self, node_id: str) -> None:
@@ -281,7 +286,7 @@ class SQLiteSearchIndexAdapter(SearchIndexPort):
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
         sql = f"""
-            SELECT v.node_id, v.embedding_json, v.norm
+            SELECT v.node_id, v.embedding_json, v.embedding_blob, v.quant_scale, v.dim, v.norm
             FROM search_vectors v
             JOIN search_docs d ON d.node_id = v.node_id
             {where}
@@ -289,10 +294,17 @@ class SQLiteSearchIndexAdapter(SearchIndexPort):
         with self._b.lock:
             rows = self._b.conn.execute(sql, params).fetchall()
 
+        q_dim = len(query_embedding)
         hits: list[SearchHit] = []
         for r in rows:
-            vec = json.loads(r["embedding_json"])
-            if len(vec) != len(query_embedding):
+            blob = r["embedding_blob"]
+            if blob is not None and int(r["dim"] or 0) == q_dim:
+                vec = self._dequantize_int8(blob, float(r["quant_scale"] or 1.0))
+            elif r["embedding_json"]:
+                vec = json.loads(r["embedding_json"])
+            else:
+                continue
+            if len(vec) != q_dim:
                 continue
             dot = sum(a * b for a, b in zip(query_embedding, vec))
             denom = q_norm * float(r["norm"])
@@ -302,6 +314,64 @@ class SQLiteSearchIndexAdapter(SearchIndexPort):
                     hits.append(SearchHit(node_id=r["node_id"], score=sim, channel="vector"))
         hits.sort(key=lambda h: (-h.score, h.node_id))
         return hits[:top_k]
+
+    def rerank_late_interaction(
+        self,
+        query: str,
+        candidate_ids: list[str],
+    ) -> dict[str, float]:
+        """Lightweight ColBERT-inspired token-level MaxSim reranker over candidate docs (pure stdlib)."""
+        q_tokens = list(dict.fromkeys(segment_for_fts(query, for_query=True)))[:24]
+        if not q_tokens or not candidate_ids:
+            return {}
+        unique_ids = list(dict.fromkeys(candidate_ids))[:64]
+        placeholders = ",".join("?" for _ in unique_ids)
+        with self._b.lock:
+            rows = self._b.conn.execute(
+                f"SELECT node_id, title, tokens_text FROM search_docs WHERE node_id IN ({placeholders})",
+                unique_ids,
+            ).fetchall()
+
+        scores: dict[str, float] = {}
+        for r in rows:
+            nid = r["node_id"]
+            title_toks = set(segment_for_fts(str(r["title"] or ""), for_query=False))
+            doc_toks = set(str(r["tokens_text"] or "").split()) | title_toks
+            if not doc_toks:
+                scores[nid] = 0.0
+                continue
+            total_max_sim = 0.0
+            for qt in q_tokens:
+                if qt in title_toks:
+                    total_max_sim += 1.0
+                    continue
+                if qt in doc_toks:
+                    total_max_sim += 0.85
+                    continue
+                best = 0.0
+                q_len = len(qt)
+                for dt in doc_toks:
+                    if q_len >= 3 and (qt in dt or dt in qt):
+                        cand = min(q_len, len(dt)) / max(q_len, len(dt)) * 0.72
+                        if cand > best:
+                            best = cand
+                total_max_sim += best
+            scores[nid] = round(min(1.0, total_max_sim / len(q_tokens)), 4)
+        return scores
+
+    @staticmethod
+    def _quantize_int8(vec: list[float]) -> tuple[bytes, float, int]:
+        max_abs = max((abs(v) for v in vec), default=0.0)
+        scale = (max_abs / 127.0) if max_abs > 0.0 else 1.0
+        inv = 1.0 / scale
+        arr = array.array("b", (max(-127, min(127, int(round(v * inv)))) for v in vec))
+        return arr.tobytes(), scale, len(vec)
+
+    @staticmethod
+    def _dequantize_int8(blob: bytes, scale: float) -> list[float]:
+        arr = array.array("b")
+        arr.frombytes(blob)
+        return [v * scale for v in arr]
 
     def has_vectors(self) -> bool:
         with self._b.lock:

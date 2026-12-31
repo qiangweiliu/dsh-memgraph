@@ -13,6 +13,7 @@ from dsh_memgraph.domain.models import (
     DirectoryNode,
     EdgeType,
     GraphNode,
+    GraphView,
     MemoryEvent,
     NodeType,
     RelationScope,
@@ -97,6 +98,8 @@ class OnlineDeltaGraphBuilder:
             summary_by_id = {d.dir_id: d.project_summary for d in delta.upserted if d.project_summary}
             files_by_id = {d.dir_id: d.sample_files for d in delta.upserted if d.sample_files}
             briefs_by_id = {d.dir_id: d.file_briefs for d in delta.upserted if d.file_briefs}
+            ranks_by_id = {d.dir_id: d.file_ranks for d in delta.upserted if d.file_ranks}
+            rules_by_id = {d.dir_id: d.scoped_rules for d in delta.upserted if d.scoped_rules}
             target_dirs = all_dirs if delta.full_sync else delta.upserted
             seen_ws: set[str] = set()
 
@@ -117,6 +120,8 @@ class OnlineDeltaGraphBuilder:
                 dir_summary = entry.project_summary or summary_by_id.get(entry.dir_id, "")
                 sample_files = entry.sample_files or files_by_id.get(entry.dir_id, [])
                 file_briefs = entry.file_briefs or briefs_by_id.get(entry.dir_id, {})
+                file_ranks = entry.file_ranks or ranks_by_id.get(entry.dir_id, {})
+                scoped_rules = entry.scoped_rules or rules_by_id.get(entry.dir_id, [])
                 brief_index_text = " ".join(f"{k} {v}" for k, v in list(file_briefs.items())[:10])
 
                 if entry.is_project:
@@ -135,6 +140,8 @@ class OnlineDeltaGraphBuilder:
                             "summary": dir_summary,
                             "sample_files": sample_files,
                             "file_briefs": file_briefs,
+                            "file_ranks": file_ranks,
+                            "scoped_rules": scoped_rules,
                         },
                     )
                     self.graph_store.upsert_node(proj_node)
@@ -174,6 +181,8 @@ class OnlineDeltaGraphBuilder:
                         "summary": dir_summary,
                         "sample_files": sample_files,
                         "file_briefs": file_briefs,
+                        "file_ranks": file_ranks,
+                        "scoped_rules": scoped_rules,
                         "depth": entry.depth,
                     },
                 )
@@ -298,12 +307,17 @@ class OnlineDeltaGraphBuilder:
                             "occurred_at": ev.occurred_at,
                             "importance": ev.importance,
                             "event_kind": ev.event_kind,
+                            "memory_layer": ev.memory_layer,
                             "source_origin": ev.source_origin,
+                            "mem_cube_scope": ev.mem_cube_scope,
                             "source_turns": ev.source_turns,
                             "confidence": ev.confidence,
+                            "support_count": ev.support_count,
+                            "contradict_count": ev.contradict_count,
                             "decisions": ev.decisions,
                             "pitfalls": ev.pitfalls,
                             "process_steps": ev.process_steps,
+                            "foresight_items": ev.foresight_items,
                             "fact_claims": [c.to_dict() for c in ev.fact_claims],
                             "entities": ev.entities,
                             "related_paths": ev.related_paths,
@@ -318,6 +332,7 @@ class OnlineDeltaGraphBuilder:
                             " ".join(ev.decisions),
                             " ".join(ev.pitfalls),
                             " ".join(ev.process_steps),
+                            " ".join(ev.foresight_items),
                             " ".join(ev.entities),
                             " ".join(ev.related_paths),
                         ]
@@ -327,8 +342,60 @@ class OnlineDeltaGraphBuilder:
                     # Refresh non-temporal attachment edges for this event
                     self.graph_store.delete_edges_for_source(
                         ev.event_id,
-                        {EdgeType.OCCURRED_ON, EdgeType.INVOLVES_DIR, EdgeType.BELONGS_TO, EdgeType.MENTIONS},
+                        {EdgeType.OCCURRED_ON, EdgeType.INVOLVES_DIR, EdgeType.BELONGS_TO, EdgeType.MENTIONS, EdgeType.FOLLOWS_UP},
                     )
+
+                    # EverMemOS Foresight: materialize pending future intentions/reminders as first-class nodes
+                    for f_idx, f_text in enumerate(ev.foresight_items[:4]):
+                        fid = f"fsg:{hashlib.sha1(f'{ev.event_id}:{f_idx}:{f_text}'.encode('utf-8')).hexdigest()[:10]}"
+                        f_node = GraphNode(
+                            node_id=fid,
+                            node_type=NodeType.FORESIGHT,
+                            label=f_text[:72],
+                            scope=ev_scope,
+                            project_id=primary_proj_id,
+                            day=ev.day,
+                            properties={
+                                "summary": f_text,
+                                "source_event_id": ev.event_id,
+                                "status": "open",
+                                "occurred_at": ev.occurred_at,
+                                "importance": 0.88,
+                            },
+                        )
+                        self.graph_store.upsert_node(f_node)
+                        self._index_node(f_node, body=f"foresight todo reminder {f_text} {ev.title}")
+                        self.graph_store.upsert_edge(
+                            TemporalGraphEdge(
+                                edge_id=make_edge_id(ev.event_id, EdgeType.FOLLOWS_UP, fid),
+                                source_id=ev.event_id,
+                                target_id=fid,
+                                edge_type=EdgeType.FOLLOWS_UP,
+                                scope=ev_scope,
+                                graph_view=GraphView.SEMANTIC,
+                                weight=0.88,
+                                valid_at=ev.occurred_at,
+                                created_at=now,
+                            )
+                        )
+
+                    # MAGMA Causal view: link event's pitfalls/fixes to involved entities via CAUSED_BY
+                    if ev.pitfalls and ev.entities:
+                        lead_ent = self._ensure_entity(ev.entities[0])
+                        self.graph_store.upsert_edge(
+                            TemporalGraphEdge(
+                                edge_id=make_edge_id(ev.event_id, EdgeType.CAUSED_BY, lead_ent),
+                                source_id=ev.event_id,
+                                target_id=lead_ent,
+                                edge_type=EdgeType.CAUSED_BY,
+                                scope=ev_scope,
+                                graph_view=GraphView.CAUSAL,
+                                weight=0.85,
+                                valid_at=ev.occurred_at,
+                                created_at=now,
+                                properties={"pitfall": ev.pitfalls[0][:140]},
+                            )
+                        )
 
                     # Event -> Day (GLOBAL timeline; tagged with source_origin for physical layer separation)
                     self.graph_store.upsert_edge(
@@ -411,6 +478,11 @@ class OnlineDeltaGraphBuilder:
 
                 # Link shared entities atomically within the same day transaction
                 self._link_shared_entities(day_touched_entities, now)
+                self.graph_store.append_event_log(
+                    "day_delta_committed",
+                    day_node_id,
+                    {"day": day_summary.day, "events": len(day_summary.events)},
+                )
 
             committed_days.append(day_summary.day)
             # Safe atomic boundary right after committing this day
