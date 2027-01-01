@@ -295,7 +295,7 @@ def extract_paths(text: str, cwd: str | None = None) -> list[str]:
         paths.append(cwd.strip())
     for regex in (WIN_PATH_RE, POSIX_PATH_RE, REL_PATH_RE):
         for match in regex.findall(text):
-            cleaned = match.rstrip(".,;:)]}'\"")
+            cleaned = match.strip("`'\"()[]<>").rstrip(".,;:)]}'\"`")
             if cleaned and cleaned not in paths:
                 paths.append(cleaned)
     return paths
@@ -974,8 +974,8 @@ class LLMExtractor(DayExtractor):
             "请遵守以下原则：\n"
             "1. **禁止过度过滤日常工作**：凡是真实发生的工作与操作（写代码、改 UI、跑测试/基准、安装配置、排查报错、渲染视频、调研方案、文档编写等），"
             "即使只是阶段性操作，也要作为工作日志（task/worklog）保留下来，绝不要以“不够长期”为由丢弃！\n"
-            "2. **仅过滤纯噪声与自我指涉**：只跳过纯连通性测试（如 hi/test/123）、无实质内容的寒暄、反复出现的常驻系统/方法论模板提示词，"
-            "以及“盘点本机历史记忆”的元查询及其盘点回声。\n"
+            "2. **仅过滤纯噪声、模型自述与自我指涉**：只跳过纯连通性测试（如 hi/test/123）、无实质内容的寒暄、模型自我身份声明（如“我是某某模型，由某某公司开发”）、"
+            "反复出现的常驻系统/方法论模板提示词，以及“盘点本机历史记忆”的元查询及其盘点回声。\n"
             "3. **保留负向约束、踩坑教训与试错过程（Anti-Patterns & Process）**：除了正向结论，还要把踩过的坑/报错写入 \"pitfalls\"，把尝试过的路径/临时调整的参数写入 \"process_steps\"，把用户口头纠偏（如“以后别这样”“这个方向不对”“默认用 X”）单独标记为 \"constraint\" 或 \"preference\"。\n"
             "4. **严格物理区分来源主体（source_origin）**：每条事件必须标注 \"source_origin\": \"user_fact\"|\"tool_log\"|\"agent_output\"：\n"
             "   - \"user_fact\"：有明确用户诉求、用户经历或用户确认决定的事件；\n"

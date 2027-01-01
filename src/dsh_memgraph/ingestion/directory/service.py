@@ -429,7 +429,8 @@ class DirectoryService:
                 self.config.project_markers,
                 allow_lightweight_heuristic=(parent_project is None),
             )
-            is_project = bool(markers)
+            # Prevent monorepo/Cargo internal sub-crates from polluting top-level skeleton projects
+            is_project = bool(markers) and (parent_project is None or ".git" in markers)
             sample_files = collect_notable_files(current, cur_patterns, limit=16)
             file_ranks = compute_directory_file_ranks(current, sample_files)
             if file_ranks:

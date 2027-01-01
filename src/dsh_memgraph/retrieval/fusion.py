@@ -133,15 +133,21 @@ class RRFFusionEngine:
             decay = self._time_decay(node.day, today, source_origin=source_origin, event_kind=event_kind)
             day_boost = 1.35 if (node.day and node.day in day_set) else 1.0
             type_prior = {
-                NodeType.PROCEDURAL: 1.16,
-                NodeType.EVENT: 1.12,
+                NodeType.PROCEDURAL: 1.18,
+                NodeType.EVENT: 1.22,
                 NodeType.FORESIGHT: 1.06,
-                NodeType.COMMUNITY: 1.02,
+                NodeType.COMMUNITY: 1.04,
                 NodeType.DAY: 0.96,
-                NodeType.PROJECT: 0.90,
-                NodeType.DIRECTORY: 0.85,
-                NodeType.ENTITY: 0.78,
+                NodeType.PROJECT: 0.92,
+                NodeType.DIRECTORY: 0.62,
+                NodeType.ENTITY: 0.72,
             }.get(node.node_type, 0.85)
+            decision_boost = (
+                1.10
+                if node.node_type == NodeType.EVENT
+                and (node.properties.get("decisions") or node.properties.get("fact_claims"))
+                else 1.0
+            )
             source_prior = (
                 self.SOURCE_ORIGIN_PRIORS.get(source_origin, 1.0)
                 if node.node_type == NodeType.EVENT and source_origin
@@ -149,7 +155,7 @@ class RRFFusionEngine:
             )
             late_boost = 1.0 + 0.25 * float(maxsim_scores.get(nid, 0.0))
 
-            final_score = base_rrf * type_prior * source_prior * (0.75 + 0.25 * importance) * decay * day_boost * late_boost
+            final_score = base_rrf * type_prior * decision_boost * source_prior * (0.75 + 0.25 * importance) * decay * day_boost * late_boost
 
             related_nodes = []
             incident_edges = self.graph_store.list_edges(node_id=nid, only_valid=only_valid, as_of=as_of)
