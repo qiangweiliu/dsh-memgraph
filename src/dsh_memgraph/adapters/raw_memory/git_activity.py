@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import subprocess
 from collections import defaultdict
 from pathlib import Path
@@ -104,6 +105,16 @@ class GitWorkspaceActivityAdapter(WorkspaceActivityPort):
                 title = f"[{project_name}] {len(ordered)} 次 Git 提交：{subjects[-1][:48]}"
             summary = f"项目 {project_name} 在 {day} 完成 {len(ordered)} 次代码提交：" + "；".join(subjects[:5])
             process_steps = [f"[{c['timestamp'][11:16]} {c['sha'][:7]}] {c['subject']}" for c in ordered[:6]]
+            decisions = [
+                c["subject"][:120]
+                for c in ordered
+                if re.match(r"^(?:feat|refactor|arch|perf|build|v\d)", c["subject"], re.IGNORECASE)
+            ][:4]
+            pitfalls = [
+                c["subject"][:120]
+                for c in ordered
+                if re.match(r"^(?:fix|hotfix|bugfix|revert)", c["subject"], re.IGNORECASE)
+            ][:4]
             seed = f"git:{root_str.lower()}:{day}"
             event_id = f"evt:{day}:git{hashlib.sha1(seed.encode('utf-8')).hexdigest()[:8]}"
 
@@ -115,12 +126,12 @@ class GitWorkspaceActivityAdapter(WorkspaceActivityPort):
                     summary=summary[:380],
                     occurred_at=ordered[0]["timestamp"],
                     importance=0.84,
-                    event_kind="task",
+                    event_kind="decision" if decisions else "task",
                     source_origin="workspace_activity",
                     source_turns=len(ordered),
                     confidence=0.95,
-                    decisions=[],
-                    pitfalls=[],
+                    decisions=decisions,
+                    pitfalls=pitfalls,
                     process_steps=process_steps,
                     fact_claims=[],
                     entities=[project_name],

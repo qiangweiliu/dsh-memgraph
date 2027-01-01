@@ -160,8 +160,19 @@ class RRFFusionEngine:
 
             final_score = base_rrf * type_prior * decision_boost * source_prior * (0.75 + 0.25 * importance) * decay * day_boost * late_boost
 
-            related_nodes = []
             incident_edges = self.graph_store.list_edges(node_id=nid, only_valid=only_valid, as_of=as_of)
+            is_skeleton_project = (
+                node.node_type == NodeType.PROJECT
+                and not is_structural_query
+                and not any(
+                    (e.source_id.startswith("evt:") or e.target_id.startswith("evt:"))
+                    for e in incident_edges
+                )
+            )
+            if is_skeleton_project:
+                final_score *= 0.45
+
+            related_nodes = []
             for edge in incident_edges[:10]:
                 nb_id = edge.target_id if edge.source_id == nid else edge.source_id
                 nb = _get_node(nb_id)
