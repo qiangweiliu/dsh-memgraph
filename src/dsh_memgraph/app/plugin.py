@@ -894,6 +894,132 @@ class DshMemGraphPlugin:
             self.container.directory.scan_all()
         return {"added": True, "path": str(target), "watch_roots": list(self.config.directory.watch_roots)}
 
+    def list_memories(
+        self,
+        *,
+        limit: int = 50,
+        event_kind: str | None = None,
+        memory_layer: str | None = None,
+        day: str | None = None,
+    ) -> dict[str, Any]:
+        """List stored memory events for Human-in-the-Loop review, editing, and deletion."""
+        events = self.container.summary_store.list_events(day=day or None)
+        out: list[dict[str, Any]] = []
+        for ev in events:
+            if event_kind and ev.event_kind != event_kind:
+                continue
+            ev_layer = getattr(ev, "memory_layer", None)
+            if hasattr(ev_layer, "value"):
+                ev_layer = ev_layer.value
+            if memory_layer and str(ev_layer or "") != memory_layer:
+                continue
+            out.append(
+                {
+                    "event_id": ev.event_id,
+                    "day": ev.day,
+                    "event_kind": ev.event_kind,
+                    "memory_layer": str(ev_layer or ""),
+                    "source_origin": getattr(ev, "source_origin", "user_fact"),
+                    "title": ev.title,
+                    "summary": ev.summary,
+                    "decisions": list(ev.decisions),
+                    "pitfalls": list(getattr(ev, "pitfalls", [])),
+                    "foresight_items": list(getattr(ev, "foresight_items", [])),
+                    "related_paths": list(ev.related_paths),
+                }
+            )
+            if len(out) >= max(1, min(200, int(limit))):
+                break
+        return {"count": len(out), "memories": out}
+
+    def update_memory_event(
+        self,
+        event_id: str,
+        *,
+        title: str | None = None,
+        summary: str | None = None,
+        event_kind: str | None = None,
+        decisions: list[str] | None = None,
+        pitfalls: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Human-in-the-Loop edit: update a memory event across summary store, graph node, and search index."""
+        eid = (event_id or "").strip()
+        if not eid:
+            raise ValueError("event_id is required")
+        with self.container.write_lock:
+            ev = self.container.summary_store.get_event(eid)
+            if ev is None:
+                return {"updated": False, "found": False, "event_id": eid}
+            ds = self.container.summary_store.get_day_summary(ev.day)
+            if ds is None:
+                return {"updated": False, "found": False, "event_id": eid}
+
+            target_ev = next((e for e in ds.events if e.event_id == eid), None)
+            if target_ev is None:
+                return {"updated": False, "found": False, "event_id": eid}
+
+            if title is not None and title.strip():
+                target_ev.title = title.strip()
+            if summary is not None and summary.strip():
+                target_ev.summary = summary.strip()
+            if event_kind is not None and event_kind.strip():
+                target_ev.event_kind = event_kind.strip()
+            if decisions is not None:
+                target_ev.decisions = [str(d).strip() for d in decisions if str(d).strip()]
+            if pitfalls is not None and hasattr(target_ev, "pitfalls"):
+                target_ev.pitfalls = [str(p).strip() for p in pitfalls if str(p).strip()]
+
+            with self.container.graph_store.atomic():
+                self.container.summary_store.save_day_summary(ds)
+                node = self.container.graph_store.get_node(eid)
+                if node is not None:
+                    node.label = target_ev.title
+                    node.properties["title"] = target_ev.title
+                    node.properties["summary"] = target_ev.summary
+                    node.properties["event_kind"] = target_ev.event_kind
+                    node.properties["decisions"] = list(target_ev.decisions)
+                    if hasattr(target_ev, "pitfalls"):
+                        node.properties["pitfalls"] = list(target_ev.pitfalls)
+                    self.container.graph_store.upsert_node(node)
+                    body = " ".join(
+                        [
+                            target_ev.title,
+                            target_ev.summary,
+                            " ".join(target_ev.decisions),
+                            " ".join(getattr(target_ev, "pitfalls", [])),
+                            " ".join(target_ev.entities),
+                            " ".join(target_ev.related_paths),
+                        ]
+                    )
+                    self.container.search_index.upsert_document(
+                        node_id=eid,
+                        node_type=node.node_type.value,
+                        scope=node.scope.value,
+                        project_id=node.project_id,
+                        day=node.day,
+                        title=target_ev.title,
+                        body=body,
+                    )
+            return {"updated": True, "found": True, "event": target_ev.to_dict()}
+
+    def delete_memory_event(self, event_id: str) -> dict[str, Any]:
+        """Human-in-the-Loop delete: remove a memory event cleanly from summary, graph, and search index."""
+        eid = (event_id or "").strip()
+        if not eid:
+            raise ValueError("event_id is required")
+        with self.container.write_lock:
+            ev = self.container.summary_store.get_event(eid)
+            if ev is None:
+                return {"deleted": False, "found": False, "event_id": eid}
+            ds = self.container.summary_store.get_day_summary(ev.day)
+            with self.container.graph_store.atomic():
+                if ds is not None:
+                    ds.events = [e for e in ds.events if e.event_id != eid]
+                    self.container.summary_store.save_day_summary(ds)
+                self.container.graph_store.delete_node(eid)
+                self.container.search_index.delete_document(eid)
+            return {"deleted": True, "found": True, "event_id": eid}
+
     def __enter__(self) -> "DshMemGraphPlugin":
         return self
 

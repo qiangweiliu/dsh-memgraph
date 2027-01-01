@@ -256,6 +256,15 @@ class LocalHTTPDaemon:
                         )
                     elif parsed.path == "/preferences":
                         self._send_json(HTTPStatus.OK, {"preferences": plugin.list_preferences()})
+                    elif parsed.path == "/memories":
+                        limit = int(qs.get("limit", ["50"])[0])
+                        kind = qs.get("kind", [None])[0]
+                        layer = qs.get("layer", [None])[0]
+                        day = qs.get("day", [None])[0]
+                        self._send_json(
+                            HTTPStatus.OK,
+                            plugin.list_memories(limit=limit, event_kind=kind, memory_layer=layer, day=day),
+                        )
                     elif parsed.path == "/procedural":
                         limit = int(qs.get("limit", ["20"])[0])
                         self._send_json(HTTPStatus.OK, {"playbooks": plugin.list_procedural_playbooks(limit=limit)})
@@ -422,6 +431,19 @@ class LocalHTTPDaemon:
                         self._send_json(HTTPStatus.OK, plugin.reset_token_usage())
                     elif parsed.path == "/watch-roots/register":
                         res = plugin.register_watch_root(str(body.get("path") or ""))
+                        self._send_json(HTTPStatus.OK, res)
+                    elif parsed.path == "/memories/update":
+                        res = plugin.update_memory_event(
+                            str(body.get("event_id") or ""),
+                            title=body.get("title"),
+                            summary=body.get("summary"),
+                            event_kind=body.get("event_kind"),
+                            decisions=body.get("decisions"),
+                            pitfalls=body.get("pitfalls"),
+                        )
+                        self._send_json(HTTPStatus.OK, res)
+                    elif parsed.path == "/memories/delete":
+                        res = plugin.delete_memory_event(str(body.get("event_id") or ""))
                         self._send_json(HTTPStatus.OK, res)
                     elif parsed.path == "/directories/check-drift":
                         force_flag = bool(body.get("force", True))

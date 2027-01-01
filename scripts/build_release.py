@@ -30,10 +30,12 @@ EXCLUDED_DIRS = {
     ".pytest_cache",
     "node_modules",
     "data",
+    "runtime",
     "dist",
     "build",
     ".dsh_memgraph",
 }
+EXCLUDED_FILES = {"token_usage.json", "dsh-memgraph.config.json"}
 EXCLUDED_SUFFIXES = {".pyc", ".pyo", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm"}
 
 
@@ -57,6 +59,8 @@ def _should_skip(rel_parts: tuple[str, ...], name: str) -> bool:
     for p in rel_parts:
         if p in EXCLUDED_DIRS or p.endswith(".egg-info"):
             return True
+    if name in EXCLUDED_FILES:
+        return True
     if any(name.endswith(suf) for suf in EXCLUDED_SUFFIXES):
         return True
     return False

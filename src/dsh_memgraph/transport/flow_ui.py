@@ -534,6 +534,24 @@ def render_flow_ui_html(default_view: str = "flow") -> str:
 
         <div class="card">
           <div class="section-label">
+            <span>记忆审核与人工纠错</span>
+            <button id="refreshMemBtn" class="btn" style="padding:2px 8px;font-size:11px;min-height:22px;">刷新</button>
+          </div>
+          <div class="field" style="margin-bottom:8px;">
+            <select id="memKindFilter" style="width:100%;background:rgba(255,255,255,0.04);color:var(--text);border:1px solid rgba(255,255,255,0.12);border-radius:7px;padding:5px 8px;font-size:12px;">
+              <option value="">全部记忆类型</option>
+              <option value="preference">长期偏好 (preference)</option>
+              <option value="constraint">避坑约束 (constraint)</option>
+              <option value="decision">技术决策 (decision)</option>
+              <option value="task">工作记录 (task)</option>
+            </select>
+          </div>
+          <div id="memReviewList" style="display:flex;flex-direction:column;gap:6px;max-height:240px;overflow-y:auto;font-size:11px;"></div>
+          <div id="memReviewMsg" style="font-size:11px;margin-top:6px;color:var(--text-muted);"></div>
+        </div>
+
+        <div class="card">
+          <div class="section-label">
             <span>存储目录设置</span>
             <span id="settingsState" style="color:var(--text-muted);font-size:11px;"></span>
           </div>
@@ -1145,11 +1163,81 @@ async function loadGraphBadgeStats() {
 
 /*__GRAPH_3D_JS__*/
 
+async function loadMemoryReview() {
+  const listEl = document.getElementById("memReviewList");
+  const msgEl = document.getElementById("memReviewMsg");
+  const kind = document.getElementById("memKindFilter").value;
+  try {
+    const qs = kind ? `?limit=40&kind=${encodeURIComponent(kind)}` : "?limit=40";
+    const res = await fetch(`/memories${qs}`);
+    const data = await res.json();
+    const items = (data && data.memories) || [];
+    if (!items.length) {
+      listEl.innerHTML = `<div style="color:var(--text-muted);">暂无记忆条目</div>`;
+      msgEl.textContent = "";
+      return;
+    }
+    listEl.innerHTML = items.map(m => `
+      <div class="mem-card" data-eid="${escapeHtml(m.event_id)}" style="background:rgba(255,255,255,0.025);border:1px solid rgba(255,255,255,0.07);border-radius:7px;padding:7px 8px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <span style="font-weight:600;color:var(--text);">${escapeHtml(m.title)}</span>
+          <span style="font-size:10px;color:var(--accent);flex-shrink:0;">${escapeHtml(m.day)} · ${escapeHtml(m.event_kind)}</span>
+        </div>
+        <div style="color:var(--text-muted);margin:4px 0 6px;line-height:1.4;word-break:break-word;">${escapeHtml((m.summary || "").slice(0, 140))}</div>
+        <div style="display:flex;gap:6px;">
+          <button class="btn mem-edit-btn" data-eid="${escapeHtml(m.event_id)}" style="padding:2px 8px;font-size:10px;min-height:20px;">编辑</button>
+          <button class="btn mem-del-btn" data-eid="${escapeHtml(m.event_id)}" style="padding:2px 8px;font-size:10px;min-height:20px;color:#f45b69;">删除</button>
+        </div>
+      </div>`).join("");
+
+    listEl.querySelectorAll(".mem-edit-btn").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const eid = btn.dataset.eid;
+        const cur = items.find(x => x.event_id === eid);
+        if (!cur) return;
+        const newTitle = window.prompt("修改记忆标题：", cur.title);
+        if (newTitle === null) return;
+        const newSummary = window.prompt("修改记忆摘要：", cur.summary);
+        if (newSummary === null) return;
+        const r = await fetch("/memories/update", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ event_id: eid, title: newTitle, summary: newSummary }),
+        });
+        const out = await r.json();
+        msgEl.textContent = out.updated ? `已更新 ${eid}` : `更新失败：${out.error || "未找到"}`;
+        loadMemoryReview();
+      });
+    });
+
+    listEl.querySelectorAll(".mem-del-btn").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const eid = btn.dataset.eid;
+        if (!window.confirm(`确定永久删除记忆 ${eid}？`)) return;
+        const r = await fetch("/memories/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ event_id: eid }),
+        });
+        const out = await r.json();
+        msgEl.textContent = out.deleted ? `已删除 ${eid}` : `删除失败：${out.error || "未找到"}`;
+        loadMemoryReview();
+      });
+    });
+  } catch (err) {
+    msgEl.textContent = `加载记忆列表失败：${err.message}`;
+  }
+}
+
+document.getElementById("refreshMemBtn").addEventListener("click", loadMemoryReview);
+document.getElementById("memKindFilter").addEventListener("change", loadMemoryReview);
+
 syncSessionOptions();
 renderAll();
 connectSSE();
 loadStorageSettings();
 loadTokenUsage();
+loadMemoryReview();
 loadGraphBadgeStats();
 setActiveView(params.get("view") || DEFAULT_VIEW);
 </script>
