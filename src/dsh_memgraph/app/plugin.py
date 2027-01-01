@@ -1605,7 +1605,15 @@ class DshMemGraphPlugin:
         )
 
     def get_stats(self) -> dict[str, Any]:
-        return self.container.graph_store.get_stats()
+        stats = dict(self.container.graph_store.get_stats())
+        try:
+            projects = self.list_projects()
+            with_ev = sum(1 for p in projects if int(p.get("event_count", 0)) > 0)
+            stats["projects_with_events"] = with_ev
+            stats["skeleton_only_projects"] = max(0, len(projects) - with_ev)
+        except Exception:
+            pass
+        return stats
 
     def export_mermaid(
         self,

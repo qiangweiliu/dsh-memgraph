@@ -196,11 +196,74 @@ class LocalFileMemoryAdapter(RawMemoryPort):
         if not lines:
             return ""
         if pointer.start_line is None:
-            return "\n".join(f"{i + 1}: {line}" for i, line in enumerate(lines[:100]))
-        start_idx = max(0, pointer.start_line - 1 - max(0, context_lines))
-        end_line = pointer.end_line if pointer.end_line is not None else pointer.start_line
-        end_idx = min(len(lines), end_line + max(0, context_lines))
-        return "\n".join(f"{i + 1}: {lines[i]}" for i in range(start_idx, end_idx))
+            selected = [(i + 1, line) for i, line in enumerate(lines[:100])]
+        else:
+            start_idx = max(0, pointer.start_line - 1 - max(0, context_lines))
+            end_line = pointer.end_line if pointer.end_line is not None else pointer.start_line
+            end_idx = min(len(lines), end_line + max(0, context_lines))
+            selected = [(i + 1, lines[i]) for i in range(start_idx, end_idx)]
+
+        # For DSH v4 JSONL/JSONL.ZSTD sessions, format semantic dialogue & tool frames cleanly
+        # instead of dumping raw streaming JSON metadata/signatures.
+        suffixes = [s.lower() for s in path.suffixes]
+        is_jsonl = ".jsonl" in suffixes
+        if is_jsonl:
+            formatted = self._format_dsh_detail_lines(selected, fallback_day=self._infer_default_day(path))
+            if formatted:
+                return "\n".join(formatted)
+        return "\n".join(f"{ln}: {txt[:800]}" for ln, txt in selected)
+
+    def _format_dsh_detail_lines(self, selected: list[tuple[int, str]], *, fallback_day: str) -> list[str]:
+        out: list[str] = []
+        saw_v4_frame = False
+        for line_no, raw in selected:
+            stripped = raw.strip()
+            if not stripped or not stripped.startswith("{"):
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict) or not isinstance(obj.get("type"), str):
+                continue
+            ev_type = obj["type"]
+            if "/" not in ev_type and ev_type != "session":
+                continue
+            saw_v4_frame = True
+            _, ts = self._extract_day_and_ts(obj.get("time"), fallback_day)
+            if ev_type == "user/message":
+                data = obj.get("data") or {}
+                src_kind = (data.get("source") or {}).get("kind")
+                if src_kind and src_kind != "user":
+                    continue
+                content = _extract_text_blocks(data.get("content"))
+                if content and not content.startswith("<system-reminder>") and not content.startswith("Current runtime context."):
+                    out.append(f"[L{line_no} | {ts} | USER] {re.sub(r'\\s+', ' ', content)[:800]}")
+            elif ev_type == "assistant/message":
+                data = obj.get("data") or {}
+                msg = data.get("message") or {}
+                content = _extract_text_blocks(msg.get("content"), include_reasoning=False)
+                if content and not _is_memory_echo(content):
+                    out.append(f"[L{line_no} | {ts} | ASSISTANT] {re.sub(r'\\s+', ' ', content)[:800]}")
+            elif ev_type == "tool/result":
+                data = obj.get("data") or {}
+                tname = str(data.get("name") or data.get("toolName") or "").strip()
+                if tname and not tname.startswith("memory_"):
+                    is_err = bool(data.get("isError") or data.get("error"))
+                    raw_out = _extract_text_blocks(data.get("content") or data.get("result") or data.get("output"))
+                    if not raw_out and isinstance(data.get("error"), str):
+                        raw_out = data["error"]
+                    snippet = re.sub(r"\s+", " ", raw_out).strip()[:240]
+                    if snippet or is_err:
+                        out.append(f"[L{line_no} | {ts} | TOOL {tname} -> {'ERROR' if is_err else 'OK'}] {snippet}")
+            elif ev_type == "compaction/summary":
+                data = obj.get("data") or {}
+                content = _strip_scaffold_headings(_extract_text_blocks(data.get("summary")))
+                if content and not _is_memory_echo(content):
+                    out.append(f"[L{line_no} | {ts} | SUMMARY] {re.sub(r'\\s+', ' ', content)[:600]}")
+        if saw_v4_frame and not out:
+            return ["[该行区间仅包含流式元数据/系统帧，无实质对话内容]"]
+        return out
 
     def _infer_default_day(self, path: Path) -> str:
         m = DATE_IN_NAME_RE.search(path.name)

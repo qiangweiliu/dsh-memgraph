@@ -382,7 +382,7 @@ const MACRO_RETROSPECTIVE_RE =
   /(?:(?:在这台|本机|当前|这个)\s*(?:pc|电脑|机器)?\s*(?:上)?\s*(?:做过|完成了|干了|做啥|有哪些)|(?:全部|所有|总体|宏观|回顾|盘点|汇总).*(?:项目|任务|工作|历史|记录)|what\s+(?:projects|tasks|work)\s+have\s+(?:we|i)\s+done)/i;
 
 const MEMORY_INTENT_CUE_RE =
-  /(?:之前|上次|记得|历史|聊过|提到|说过|项目|那天|昨天|今天|前天|上周|本周|这周|上个月|上月|本月|这个月|月份|周[一二三四五六日天]|星期[一二三四五六日天]|以前|曾经|原来|改之前|旧方案|记录|记忆|earlier|remember|last\s+time|previously|history|we\s+discussed)/i;
+  /(?:之前|上次|记得|历史|聊过|提到|说过|项目|那天|昨天|今天|前天|上周|本周|这周|上个月|上月|本月|这个月|月份|周[一二三四五六日天]|星期[一二三四五六日天]|以前|曾经|原来|改之前|旧方案|记录|记忆|评估|复盘|对比|作用|收益|进展|回顾|做过|缺陷|修复|earlier|remember|last\s+time|previously|history|we\s+discussed)/i;
 
 function normalizeSourceOrigin(value) {
   const v = String(value || '').trim().toLowerCase();
@@ -977,6 +977,22 @@ const TOOL_SPECS = [
             }),
         };
       }
+      // Attach compact coverage summary in the same response so the model doesn't need 4 extra tool calls
+      try {
+        const stRes = await callDaemonJson(daemonUrl, 'GET', '/stats', { signal: exec?.signal, timeoutMs: 1500 });
+        if (stRes?.data && res?.data && typeof res.data === 'object') {
+          res.data = {
+            ...res.data,
+            coverage: {
+              day_summaries: stRes.data.day_summaries ?? 0,
+              memory_events: stRes.data.memory_events ?? 0,
+              projects_total: stRes.data.projects ?? 0,
+              projects_with_events: stRes.data.projects_with_events ?? 0,
+              skeleton_only_projects: stRes.data.skeleton_only_projects ?? 0,
+            },
+          };
+        }
+      } catch { /* non-fatal */ }
       return res;
     },
   },
@@ -1069,6 +1085,22 @@ const TOOL_SPECS = [
         }
         return { status: res.status, data: out };
       }
+      // Attach compact coverage summary in the same response so the model doesn't need 4 extra tool calls
+      try {
+        const stRes = await callDaemonJson(daemonUrl, 'GET', '/stats', { signal: exec?.signal, timeoutMs: 1500 });
+        if (stRes?.data && res?.data && typeof res.data === 'object') {
+          res.data = {
+            ...res.data,
+            coverage: {
+              day_summaries: stRes.data.day_summaries ?? 0,
+              memory_events: stRes.data.memory_events ?? 0,
+              projects_total: stRes.data.projects ?? 0,
+              projects_with_events: stRes.data.projects_with_events ?? 0,
+              skeleton_only_projects: stRes.data.skeleton_only_projects ?? 0,
+            },
+          };
+        }
+      } catch { /* non-fatal */ }
       return res;
     },
   },
