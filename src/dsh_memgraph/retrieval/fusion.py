@@ -132,18 +132,21 @@ class RRFFusionEngine:
             importance = node.importance_score
             decay = self._time_decay(node.day, today, source_origin=source_origin, event_kind=event_kind)
             day_boost = 1.35 if (node.day and node.day in day_set) else 1.0
+            is_structural_query = bool(
+                re.search(r"目录|文件夹|路径|文件结构|仓库结构|directory|folder|path|tree|layout", query, re.IGNORECASE)
+            )
             type_prior = {
-                NodeType.PROCEDURAL: 1.18,
-                NodeType.EVENT: 1.22,
-                NodeType.FORESIGHT: 1.06,
-                NodeType.COMMUNITY: 1.04,
-                NodeType.DAY: 0.96,
-                NodeType.PROJECT: 0.92,
-                NodeType.DIRECTORY: 0.62,
-                NodeType.ENTITY: 0.72,
+                NodeType.PROCEDURAL: 1.22,
+                NodeType.EVENT: 1.28,
+                NodeType.FORESIGHT: 1.08,
+                NodeType.COMMUNITY: 1.06,
+                NodeType.DAY: 0.98,
+                NodeType.PROJECT: 0.94 if is_structural_query else 0.78,
+                NodeType.DIRECTORY: 0.85 if is_structural_query else 0.38,
+                NodeType.ENTITY: 0.70,
             }.get(node.node_type, 0.85)
             decision_boost = (
-                1.10
+                1.15
                 if node.node_type == NodeType.EVENT
                 and (node.properties.get("decisions") or node.properties.get("fact_claims"))
                 else 1.0
@@ -203,18 +206,36 @@ class RRFFusionEngine:
             )
 
         ranked.sort(key=lambda h: (-h.score, h.node_id))
-        return self._apply_lateral_inhibition_mmr(ranked, top_k=top_k)
+        is_structural_query = bool(
+            re.search(r"目录|文件夹|路径|文件结构|仓库结构|directory|folder|path|tree|layout", query, re.IGNORECASE)
+        )
+        return self._apply_lateral_inhibition_mmr(ranked, top_k=top_k, cap_skeleton=not is_structural_query)
 
     @staticmethod
-    def _apply_lateral_inhibition_mmr(hits: list[RetrievalHit], top_k: int) -> list[RetrievalHit]:
-        """SYNAPSE Lateral Inhibition / MMR: suppress near-duplicate event echoes in final Top-K."""
+    def _apply_lateral_inhibition_mmr(
+        hits: list[RetrievalHit], top_k: int, *, cap_skeleton: bool = True
+    ) -> list[RetrievalHit]:
+        """SYNAPSE Lateral Inhibition / MMR: suppress near-duplicate event echoes and cap skeleton directory noise."""
         if len(hits) <= 2:
             return hits[:top_k]
+        non_skeleton_count = sum(
+            1
+            for h in hits
+            if h.node_type in {NodeType.EVENT.value, NodeType.PROCEDURAL.value, NodeType.COMMUNITY.value, NodeType.DAY.value}
+        )
+        max_dirs = 1 if (cap_skeleton and non_skeleton_count >= 2) else top_k
         selected: list[RetrievalHit] = []
         demoted: list[RetrievalHit] = []
         seen_sigs: list[set[str]] = []
+        dir_count = 0
         for h in hits:
-            if h.node_type in {NodeType.EVENT.value, NodeType.PROCEDURAL.value}:
+            if h.node_type == NodeType.DIRECTORY.value:
+                if dir_count >= max_dirs:
+                    demoted.append(h)
+                    continue
+                dir_count += 1
+                selected.append(h)
+            elif h.node_type in {NodeType.EVENT.value, NodeType.PROCEDURAL.value}:
                 sig = _diversity_tokens(f"{h.title} {h.summary[:140]}")
                 duplicate = False
                 if len(sig) >= 3:

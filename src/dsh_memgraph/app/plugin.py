@@ -1369,19 +1369,23 @@ class DshMemGraphPlugin:
             run_snap = hub.get_run(run_id)
             if run_snap and run_snap.get("trace_id"):
                 result.decision.trace_id = str(run_snap["trace_id"])
-            # Annotate stale_paths on hits whose referenced absolute paths no longer exist on disk
+            # Normalize related_paths (strip markdown/CJK wrapper artifacts) and annotate stale_paths
             for hit in result.hits:
+                clean_paths: list[str] = []
                 stale: list[str] = []
                 for rp in hit.related_paths:
-                    raw_p = str(rp or "").strip()
+                    raw_p = str(rp or "").strip().strip("`'\"()[]<>（）【】《》“”‘’").rstrip(".,;:!?)]}'\"`）】，。；：！？》”’")
                     if not raw_p:
                         continue
+                    if raw_p not in clean_paths:
+                        clean_paths.append(raw_p)
                     try:
                         p_obj = Path(raw_p)
-                        if p_obj.is_absolute() and not p_obj.exists():
+                        if p_obj.is_absolute() and not p_obj.exists() and raw_p not in stale:
                             stale.append(raw_p)
                     except OSError:
                         continue
+                hit.related_paths = clean_paths
                 hit.stale_paths = stale
             hub.update_stage(
                 run_id,
@@ -1611,6 +1615,9 @@ class DshMemGraphPlugin:
             with_ev = sum(1 for p in projects if int(p.get("event_count", 0)) > 0)
             stats["projects_with_events"] = with_ev
             stats["skeleton_only_projects"] = max(0, len(projects) - with_ev)
+            stats["events_per_active_project"] = (
+                round(int(stats.get("memory_events", 0)) / with_ev, 2) if with_ev > 0 else 0.0
+            )
         except Exception:
             pass
         return stats

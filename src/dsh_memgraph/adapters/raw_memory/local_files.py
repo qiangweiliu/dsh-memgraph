@@ -238,13 +238,13 @@ class LocalFileMemoryAdapter(RawMemoryPort):
                     continue
                 content = _extract_text_blocks(data.get("content"))
                 if content and not content.startswith("<system-reminder>") and not content.startswith("Current runtime context."):
-                    out.append(f"[L{line_no} | {ts} | USER] {re.sub(r'\\s+', ' ', content)[:800]}")
+                    out.append(f"[L{line_no} | {ts} | USER] {self._truncate_clean(content, 800)}")
             elif ev_type == "assistant/message":
                 data = obj.get("data") or {}
                 msg = data.get("message") or {}
                 content = _extract_text_blocks(msg.get("content"), include_reasoning=False)
                 if content and not _is_memory_echo(content):
-                    out.append(f"[L{line_no} | {ts} | ASSISTANT] {re.sub(r'\\s+', ' ', content)[:800]}")
+                    out.append(f"[L{line_no} | {ts} | ASSISTANT] {self._truncate_clean(content, 800)}")
             elif ev_type == "tool/result":
                 data = obj.get("data") or {}
                 tname = str(data.get("name") or data.get("toolName") or "").strip()
@@ -253,17 +253,30 @@ class LocalFileMemoryAdapter(RawMemoryPort):
                     raw_out = _extract_text_blocks(data.get("content") or data.get("result") or data.get("output"))
                     if not raw_out and isinstance(data.get("error"), str):
                         raw_out = data["error"]
-                    snippet = re.sub(r"\s+", " ", raw_out).strip()[:240]
+                    snippet = self._truncate_clean(raw_out, 240)
                     if snippet or is_err:
                         out.append(f"[L{line_no} | {ts} | TOOL {tname} -> {'ERROR' if is_err else 'OK'}] {snippet}")
             elif ev_type == "compaction/summary":
                 data = obj.get("data") or {}
                 content = _strip_scaffold_headings(_extract_text_blocks(data.get("summary")))
                 if content and not _is_memory_echo(content):
-                    out.append(f"[L{line_no} | {ts} | SUMMARY] {re.sub(r'\\s+', ' ', content)[:600]}")
+                    out.append(f"[L{line_no} | {ts} | SUMMARY] {self._truncate_clean(content, 600)}")
         if saw_v4_frame and not out:
             return ["[该行区间仅包含流式元数据/系统帧，无实质对话内容]"]
         return out
+
+    @staticmethod
+    def _truncate_clean(text: str, limit: int) -> str:
+        compact = re.sub(r"\s+", " ", text or "").strip()
+        if len(compact) <= limit:
+            return compact
+        cut = compact[:limit]
+        for sep in ("。", "；", "\n", ". ", "，", ",", " "):
+            idx = cut.rfind(sep)
+            if idx >= limit // 2:
+                cut = cut[: idx + (1 if sep in {"。", "；", "，"} else 0)]
+                break
+        return cut.rstrip(" ,;:") + "..."
 
     def _infer_default_day(self, path: Path) -> str:
         m = DATE_IN_NAME_RE.search(path.name)

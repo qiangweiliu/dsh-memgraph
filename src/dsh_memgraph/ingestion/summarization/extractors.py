@@ -238,9 +238,13 @@ SELF_ECHO_PHRASES = (
     "根据本机 DSH 会话历史记忆图谱",
     "根据本机记忆图谱",
     "根据本机的记忆图谱",
+    "根据本机记忆库",
+    "根据本机记忆",
     "根据本机图谱",
     "根据记忆图谱",
     "记忆图谱记录",
+    "我是 Agnes-",
+    "由 Sapiens AI 开发",
     "已被写门控自动过滤",
     "连通性测试或元查询",
     "没有查到实质性任务记录",
@@ -295,10 +299,30 @@ def extract_paths(text: str, cwd: str | None = None) -> list[str]:
         paths.append(cwd.strip())
     for regex in (WIN_PATH_RE, POSIX_PATH_RE, REL_PATH_RE):
         for match in regex.findall(text):
-            cleaned = match.strip("`'\"()[]<>").rstrip(".,;:)]}'\"`")
+            cleaned = match.strip("`'\"()[]<>（）【】《》“”‘’").rstrip(".,;:!?)]}'\"`）】，。；：！？》”’")
             if cleaned and cleaned not in paths:
                 paths.append(cleaned)
     return paths
+
+
+_MD_INLINE_RE = re.compile(r"\*\*([^*]+)\*\*|__([^_]+)__|`([^`]+)`")
+_COMMIT_BULLET_RE = re.compile(r"^[0-9a-f]{7,10}\b")
+
+
+def _sanitize_slot_sentence(raw: str, max_len: int = 120) -> str:
+    """Clean markdown wrappers and normalize concise structured slot text (decisions/pitfalls/process_steps)."""
+    text = _clean_title_prefix(raw) or raw.lstrip("#-*•> ").strip()
+    text = _MD_INLINE_RE.sub(lambda m: m.group(1) or m.group(2) or m.group(3) or "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > max_len:
+        cut = text[:max_len]
+        for sep in ("。", "；", ";", "，", ",", " "):
+            idx = cut.rfind(sep)
+            if idx >= max_len // 2:
+                cut = cut[:idx]
+                break
+        text = cut.rstrip(".,;:，。；： ") + "..."
+    return text
 
 
 def _is_valid_entity_token(raw: str) -> bool:
@@ -738,24 +762,42 @@ class HeuristicExtractor(DayExtractor):
                 best_sentence = clean_s
 
         title = best_sentence[:68] + ("..." if len(best_sentence) > 68 else "")
-        decisions = [
-            s.lstrip("#-*• ").strip()
-            for s in sentences
-            if any(cue in s.lower() for cue in DECISION_CUES)
-            and not any(d != day for d in DATE_TOKEN_RE.findall(s))
-        ][:5]
+        decisions: list[str] = []
+        for role, s in tagged_sentences:
+            if any(d != day for d in DATE_TOKEN_RE.findall(s)):
+                continue
+            if not any(cue in s.lower() for cue in DECISION_CUES):
+                continue
+            # Avoid classifying transient tool/inspection narration ("我改用静态检查") as an architectural decision
+            if role == "assistant" and re.search(r"我改用|先看看|接下来跑|让我再确认", s):
+                continue
+            cleaned_d = _sanitize_slot_sentence(s, max_len=120)
+            if cleaned_d and cleaned_d not in decisions and len(decisions) < 5:
+                decisions.append(cleaned_d)
 
         pitfalls: list[str] = []
         process_steps: list[str] = []
         for role, s in tagged_sentences:
-            cleaned_s = (_clean_title_prefix(s) or s.lstrip("#-*• ").strip())[:180]
-            if not cleaned_s or any(d != day for d in DATE_TOKEN_RE.findall(cleaned_s)):
+            if any(d != day for d in DATE_TOKEN_RE.findall(s)):
                 continue
-            if (role == "tool" and "-> ERROR" in s) or PITFALL_CUE_RE.search(cleaned_s):
+            cleaned_s = _sanitize_slot_sentence(s, max_len=120)
+            if not cleaned_s:
+                continue
+            is_commit_row = bool(_COMMIT_BULLET_RE.match(cleaned_s))
+            if (role == "tool" and "-> ERROR" in s) or (
+                PITFALL_CUE_RE.search(cleaned_s)
+                and not is_commit_row
+                and len(s.strip()) <= 200
+            ):
                 if cleaned_s not in pitfalls and len(pitfalls) < 4:
                     pitfalls.append(cleaned_s)
             if (role == "tool" and "-> OK" in s) or PROCESS_STEP_CUE_RE.search(cleaned_s) or PARAM_ADJUST_RE.search(cleaned_s):
-                if cleaned_s not in process_steps and cleaned_s != title and len(process_steps) < 5:
+                if (
+                    cleaned_s not in process_steps
+                    and cleaned_s not in decisions
+                    and cleaned_s != title
+                    and len(process_steps) < 5
+                ):
                     process_steps.append(cleaned_s)
 
         summary_parts: list[str] = []
